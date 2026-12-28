@@ -1,0 +1,154 @@
+name: Build Mornye (Botones de Notificacion)
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: "Arquitectura Android (arm64-v8a recomendado para telefonos modernos)"
+        required: true
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - "arm64-v8a"
+          - "arm64-v8a,armeabi-v7a"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    env:
+      MORNYE_DISCORD_SDK: "0"
+      MORNYE_RUST_ANDROID_ABIS: ${{ github.event.inputs.abis || 'arm64-v8a' }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/.ghcup
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Apply notification buttons patch
+        run: |
+          set -euo pipefail
+          if [ ! -f patches/botones-notificacion.patch ]; then
+            echo "ERROR: No se encontro patches/botones-notificacion.patch" >&2
+            exit 1
+          fi
+          if git apply --reverse --check patches/botones-notificacion.patch 2>/dev/null; then
+            echo "El parche ya esta aplicado en el arbol."
+          elif git apply --check patches/botones-notificacion.patch 2>/dev/null; then
+            git apply patches/botones-notificacion.patch
+            echo "Parche de botones de notificacion aplicado limpiamente."
+          else
+            git apply --3way patches/botones-notificacion.patch
+            echo "Parche aplicado con fusion 3-way."
+          fi
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "25"
+
+      - name: Activate pinned Rust toolchain
+        working-directory: rust_backend
+        run: rustup show
+
+      - name: Install Rust binding generator dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-mornye-patch-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: gradle-mornye-patch-${{ runner.os }}-
+
+      - name: Cache Android NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/30.0.16248370
+          key: ndk-30.0.16248370
+
+      - name: Install Android SDK & NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;30.0.16248370" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "cmake;4.4.5"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Cache pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-mornye-patch-${{ runner.os }}-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-mornye-patch-${{ runner.os }}-
+
+      - name: Configure optional release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/release.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release.jks\n' \
+              "$KEYSTORE_PASSWORD" "${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" "$KEY_ALIAS" > android/key.properties
+            echo "Keystore propio configurado para firma constante."
+          else
+            echo "Sin keystore propio en Secrets; se usara la firma debug por defecto."
+          fi
+
+      - name: Get Flutter dependencies & generate l10n
+        run: |
+          flutter pub get
+          dart scripts/gen_l10n.dart
+
+      - name: Prepare Flutter framework patch
+        run: dart scripts/prepare_flutter_sdk.dart
+
+      - name: Build patched Mornye release APKs
+        run: |
+          chmod +x scripts/*.sh
+          bash scripts/build_android.sh --lite --target lib/main.dart
+          VERSION="$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d+ -f1)"
+          mkdir -p dist-apks
+          for f in build/app/outputs/flutter-apk/*.apk; do
+            base="$(basename "$f")"
+            cp "$f" "dist-apks/${base/app-/Mornye-${VERSION}-notif-}"
+          done
+          ls -lh dist-apks/
+
+      - name: Upload Mornye patched APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mornye-Notificacion-APK
+          path: dist-apks/*.apk
+          retention-days: 30
