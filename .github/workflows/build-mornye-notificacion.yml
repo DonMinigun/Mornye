@@ -38,22 +38,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Apply notification buttons patch
+      - name: Apply custom Mornye patches
         run: |
           set -euo pipefail
-          if [ ! -f patches/botones-notificacion.patch ]; then
-            echo "ERROR: No se encontro patches/botones-notificacion.patch" >&2
-            exit 1
-          fi
-          if git apply --reverse --check patches/botones-notificacion.patch 2>/dev/null; then
-            echo "El parche ya esta aplicado en el arbol."
-          elif git apply --check patches/botones-notificacion.patch 2>/dev/null; then
-            git apply patches/botones-notificacion.patch
-            echo "Parche de botones de notificacion aplicado limpiamente."
-          else
-            git apply --3way patches/botones-notificacion.patch
-            echo "Parche aplicado con fusion 3-way."
-          fi
+          for p in patches/botones-notificacion.patch patches/refrescar-recomendaciones.patch; do
+            if [ ! -f "$p" ]; then
+              echo "ERROR: No se encontro $p" >&2
+              exit 1
+            fi
+            if git apply --reverse --check "$p" 2>/dev/null; then
+              echo "$p ya esta aplicado en el arbol."
+            elif git apply --check "$p" 2>/dev/null; then
+              git apply "$p"
+              echo "$p aplicado limpiamente."
+            else
+              git apply --3way "$p"
+              echo "$p aplicado con fusion 3-way."
+            fi
+          done
 
       - name: Setup Java 25
         uses: actions/setup-java@v4

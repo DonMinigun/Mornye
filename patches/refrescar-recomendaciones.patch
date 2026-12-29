@@ -1,0 +1,321 @@
+diff --git a/lib/providers/home_recommendations_provider.dart b/lib/providers/home_recommendations_provider.dart
+--- a/lib/providers/home_recommendations_provider.dart
++++ b/lib/providers/home_recommendations_provider.dart
+@@ -7,6 +7,7 @@
+ import 'package:mornye/providers/download_history_provider.dart';
+ import 'package:mornye/providers/extension_provider.dart';
+ import 'package:mornye/providers/home_status_provider.dart';
++import 'package:mornye/providers/home_top_picks_provider.dart';
+ import 'package:mornye/providers/library_collections_provider.dart';
+ import 'package:mornye/providers/library_mixes_provider.dart'
+     show libraryMixesProvider, libraryMixesStartupProvider;
+@@ -27,6 +28,103 @@
+ final _log = AppLogger('HomeRecommendations');
+ 
+ const _cacheKey = 'home_recommendations_v1';
++const _refreshOffsetKey = 'home_recommendations_refresh_offset_v1';
++const _maxRecentShownKeys = 24;
++
++/// Tracks manual pull-to-refresh seed rotations so each refresh draws from a
++/// different slice of the listener's taste pool (most played, loved, recent).
++class HomeRecommendationsRefreshNotifier extends Notifier<int> {
++  @override
++  int build() => 0;
++
++  void setOffset(int offset) => state = offset;
++}
++
++final homeRecommendationsRefreshRoundProvider =
++    NotifierProvider<HomeRecommendationsRefreshNotifier, int>(
++      HomeRecommendationsRefreshNotifier.new,
++    );
++
++final List<int> _recentShownRecommendationKeys = <int>[];
++List<Track> _lastFallbackRecommendations = const [];
++
++void _rememberShownRecommendations(Iterable<Track> tracks) {
++  for (final track in tracks) {
++    final key = homeRecommendationKey(track);
++    _recentShownRecommendationKeys.remove(key);
++    _recentShownRecommendationKeys.add(key);
++  }
++  if (_recentShownRecommendationKeys.length > _maxRecentShownKeys) {
++    _recentShownRecommendationKeys.removeRange(
++      0,
++      _recentShownRecommendationKeys.length - _maxRecentShownKeys,
++    );
++  }
++}
++
++List<Track> _prioritizeFreshRecommendations(
++  List<Track> songs, {
++  required int refreshOffset,
++}) {
++  if (refreshOffset <= 0 || _recentShownRecommendationKeys.isEmpty) {
++    return songs;
++  }
++  final recent = _recentShownRecommendationKeys.toSet();
++  final unseen = <Track>[];
++  final seen = <Track>[];
++  for (final track in songs) {
++    if (recent.contains(homeRecommendationKey(track))) {
++      seen.add(track);
++    } else {
++      unseen.add(track);
++    }
++  }
++  return [...unseen, ...seen];
++}
++
++int _nextDayRefreshOffset(SharedPreferences prefs, String day, int current) {
++  var base = current;
++  final raw = prefs.getString(_refreshOffsetKey);
++  if (raw != null && raw.startsWith('$day:')) {
++    final saved = int.tryParse(raw.substring(day.length + 1));
++    if (saved != null && saved > base) base = saved;
++  }
++  return base + 1;
++}
++
++/// Pull-to-refresh entry point for Home: rotates seed songs from the user's
++/// library/history, re-evaluates their taste model, deprioritizes tracks just
++/// shown, and reloads both Recommended for You and Top Picks.
++Future<void> refreshHomeRecommendations(WidgetRef ref) async {
++  final shown = ref.read(homeRecommendationsProvider).value;
++  if (shown != null && shown.isNotEmpty) {
++    _rememberShownRecommendations(shown);
++    _lastFallbackRecommendations = shown;
++  }
++  final prefs = await SharedPreferences.getInstance();
++  final day = listeningDay(ref.read(homeTodayProvider));
++  final currentOffset = ref.read(homeRecommendationsRefreshRoundProvider);
++  final nextOffset = _nextDayRefreshOffset(prefs, day, currentOffset);
++  await Future.wait([
++    prefs.setString(_refreshOffsetKey, '$day:$nextOffset'),
++    prefs.remove(_cacheKey),
++    prefs.remove(_genreCacheKey),
++    prefs.remove(homeRecommendationOrderKey),
++  ]);
++  ref.read(homeRecommendationsRefreshRoundProvider.notifier).setOffset(
++    nextOffset,
++  );
++  ref.invalidate(homeRecommendationFitProvider);
++  ref.invalidate(homeRecommendationCandidatesProvider);
++  ref.invalidate(homeRecommendationsProvider);
++  ref.invalidate(homeGenreRecommendationsProvider);
++  await Future.wait([
++    ref
++        .read(homeRecommendationsProvider.future)
++        .then<void>((_) {}, onError: (Object _) {}),
++    refreshHomeTopPicks(ref, offset: nextOffset),
++  ]);
++}
+ 
+ /// How many songs of each kind recommendations start from.
+ const _seedsPerKind = 15;
+@@ -137,6 +235,7 @@
+ /// extension's order.
+ final homeRecommendationsProvider = FutureProvider<List<Track>>((ref) async {
+   final tracks = await ref.watch(homeRecommendationCandidatesProvider.future);
++  final refreshOffset = ref.watch(homeRecommendationsRefreshRoundProvider);
+   List<Track> first(List<Track> songs) => ref
+       .read(_shownRecommendationsProvider)
+       .keep(songs.take(homeRecommendationCount).toList(growable: false));
+@@ -145,7 +244,11 @@
+       (s) => s.autoplayPersonalization && s.usesBuiltInPlayer,
+     ),
+   );
+-  if (tracks.isEmpty || !learning) return first(tracks);
++  if (tracks.isEmpty || !learning) {
++    return first(
++      _prioritizeFreshRecommendations(tracks, refreshOffset: refreshOffset),
++    );
++  }
+ 
+   final prefs = await SharedPreferences.getInstance();
+   var order = HomeRecommendationOrder.decode(
+@@ -158,9 +261,15 @@
+     final fits = homeRecommendationFits(tracks, fit);
+     final byFit =
+         fit != null &&
+-        await ref.watch(homeRecommendationOrdersByFitProvider.future);
++        (refreshOffset > 0 ||
++            await ref.watch(homeRecommendationOrdersByFitProvider.future));
++    final ranked = byFit ? orderHomeRecommendations(tracks, fits) : tracks;
++    final ordered = _prioritizeFreshRecommendations(
++      ranked,
++      refreshOffset: refreshOffset,
++    );
+     order = HomeRecommendationOrder.of(
+-      byFit ? orderHomeRecommendations(tracks, fits) : tracks,
++      ordered,
+       tracks,
+       fits,
+     );
+@@ -274,6 +383,7 @@
+   ref.watch(extensionProvider.select(collectionSuggestionSourceKey));
+   final outsideLibrary = ref.watch(homeRecommendationFilterProvider);
+   final readSeeds = ref.watch(homeRecommendationSeedsProvider);
++  final refreshOffset = ref.watch(homeRecommendationsRefreshRoundProvider);
+   final day = listeningDay(ref.watch(homeTodayProvider));
+ 
+   Future<List<Track>> shown(List<Track> tracks) => outsideLibrary(tracks);
+@@ -295,7 +405,7 @@
+   if (usable && cached.day == day) return shown(cached.tracks);
+ 
+   final pool = await readSeeds();
+-  final round = homeRecommendationRound(day);
++  final round = homeRecommendationRound(day) + refreshOffset;
+   final source = collectionSuggestionSource(
+     extensions,
+     collectionSuggestionSeeds(pool, round: round),
+@@ -306,14 +416,18 @@
+     pool,
+     source,
+     round: round,
+-    limit: homeRecommendationKept,
++    limit: refreshOffset > 0 ? homeRecommendationKept + 12 : homeRecommendationKept,
+   );
+-  if (tracks == null) {
++  if (tracks == null || tracks.isEmpty) {
+     if (usable) return shown(cached.tracks);
++    if (_lastFallbackRecommendations.isNotEmpty) {
++      return shown(_lastFallbackRecommendations);
++    }
+     // Startup cancels extension reads under way: failing with an Exception,
+     // not an Error, has Riverpod try again in a moment.
+     throw Exception('Home has no recommendations yet');
+   }
++  _lastFallbackRecommendations = tracks;
+   await prefs.setString(
+     _cacheKey,
+     HomeRecommendationCache(
+@@ -409,13 +523,14 @@
+               )
+           ? cached.genres[genre]
+           : null;
++      final refreshOffset = ref.watch(homeRecommendationsRefreshRoundProvider);
+       final day = listeningDay(DateTime.now());
+       if (last != null && cached!.day == day) return outsideLibrary(last);
+ 
+       final pool = homeGenreRecommendationPool([
+         for (final item in mix.items) _seed(item.toTrack()),
+       ]);
+-      final round = homeRecommendationRound(day);
++      final round = homeRecommendationRound(day) + refreshOffset;
+       final source = collectionSuggestionSource(
+         extensions,
+         collectionSuggestionSeeds(pool, round: round),
+diff --git a/lib/providers/home_top_picks_provider.dart b/lib/providers/home_top_picks_provider.dart
+--- a/lib/providers/home_top_picks_provider.dart
++++ b/lib/providers/home_top_picks_provider.dart
+@@ -32,6 +32,7 @@
+   String day, {
+   int count = homeTopPicks,
+   int albums = homeTopPickAlbums,
++  int seedOffset = 0,
+ }) {
+   final found = {
+     for (final type in const ['album', 'playlist'])
+@@ -47,7 +48,7 @@
+       ofType.putIfAbsent((item.providerId, item.id), () => item);
+     }
+   }
+-  final seed = int.tryParse(day.replaceAll('-', '')) ?? 0;
++  final seed = (int.tryParse(day.replaceAll('-', '')) ?? 0) + seedOffset * 997;
+   List<ExploreItem> ordered(String type) => found[type]!.values.toList()
+     ..sort((a, b) {
+       final provider = (a.providerId ?? '').compareTo(b.providerId ?? '');
+@@ -78,12 +79,45 @@
+   (ref) => ref.watch(homeFeedExtensionProvider)?.id,
+ );
+ 
++/// Counts manual pull-to-refresh rotations on Home for Top Picks.
++class HomeTopPicksRefreshNotifier extends Notifier<int> {
++  @override
++  int build() => 0;
++
++  void setOffset(int offset) => state = offset;
++}
++
++final homeTopPicksRefreshRoundProvider =
++    NotifierProvider<HomeTopPicksRefreshNotifier, int>(
++      HomeTopPicksRefreshNotifier.new,
++    );
++
++List<ExploreItem> _lastTopPicksFallback = const [];
++
++/// Clears cached Top Picks and reloads them with a rotated seed.
++Future<void> refreshHomeTopPicks(WidgetRef ref, {required int offset}) async {
++  final current = ref.read(homeTopPicksProvider).value;
++  if (current != null && current.isNotEmpty) {
++    _lastTopPicksFallback = current;
++  }
++  final prefs = await SharedPreferences.getInstance();
++  await prefs.remove(_cacheKey);
++  ref.read(homeTopPicksRefreshRoundProvider.notifier).setOffset(offset);
++  ref.invalidate(homeTopPicksProvider);
++  try {
++    await ref.read(homeTopPicksProvider.future);
++  } on Object {
++    // Keep pull-to-refresh resilient when offline or without a feed extension.
++  }
++}
++
+ /// A day's random extension playlists and albums, kept for that day. A failed
+ /// read falls back on the last day's picks and is tried again on the next
+ /// launch.
+ final homeTopPicksProvider = FutureProvider<List<ExploreItem>>((ref) async {
+   final extensionId = ref.watch(homeTopPicksExtensionProvider);
+   if (extensionId == null) return const [];
++  final refreshOffset = ref.watch(homeTopPicksRefreshRoundProvider);
+   final day = listeningDay(ref.watch(homeTodayProvider));
+   final prefs = await SharedPreferences.getInstance();
+   final cached = _decode(prefs.getString(_cacheKey));
+@@ -97,11 +131,13 @@
+   }
+   if (sections == null) {
+     if (usable != null) return usable.items;
++    if (_lastTopPicksFallback.isNotEmpty) return _lastTopPicksFallback;
+     // Startup clears the bridge's caches and cancels reads under way: failing
+     // with an Exception, not an Error, has Riverpod try again in a moment.
+     throw Exception('Top Picks have no playlists yet');
+   }
+-  final items = pickTopPicks(sections, day);
++  final items = pickTopPicks(sections, day, seedOffset: refreshOffset);
++  if (items.isNotEmpty) _lastTopPicksFallback = items;
+   // The picks kept before albums were among them.
+   await prefs.remove('home_top_picks_v2');
+   await prefs.setString(
+diff --git a/lib/screens/home_tab.dart b/lib/screens/home_tab.dart
+--- a/lib/screens/home_tab.dart
++++ b/lib/screens/home_tab.dart
+@@ -1352,9 +1352,14 @@
+               )
+             : folding(
+                 AppRefreshIndicator(
+-                  onRefresh: () => ref.read(exploreProvider.notifier).refresh(),
++                  onRefresh: () => showExplore || showFeedError
++                      ? ref.read(exploreProvider.notifier).refresh()
++                      : refreshHomeRecommendations(ref),
+                   notificationPredicate: (notification) =>
+-                      showExplore || showFeedError,
++                      (showExplore ||
++                          showFeedError ||
++                          (_showsHome && !(hasFirstHome && _firstHolds))) &&
++                      defaultScrollNotificationPredicate(notification),
+                   child: CustomScrollView(
+                     controller: _homeScrollController,
+                     physics: hasFirstHome && _firstHolds
+@@ -1383,7 +1388,10 @@
+                               : const _HomeStatusLine(),
+                         ),
+                       AppRefreshIndicator.sliver(
+-                        enabled: showExplore || showFeedError,
++                        enabled:
++                            showExplore ||
++                            showFeedError ||
++                            (_showsHome && !(hasFirstHome && _firstHolds)),
+                       ),
+                       if (_showsHome && !crashNotice)
+                         const SliverToBoxAdapter(child: AppCrashBanner()),
