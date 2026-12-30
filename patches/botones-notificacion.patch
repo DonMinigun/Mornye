@@ -56,6 +56,35 @@ diff --git a/lib/main.dart b/lib/main.dart
        ),
        favorites: BackgroundFavorites(
          library: dependencies.libraryDatabase,
+diff --git a/lib/providers/app_backup_provider.dart b/lib/providers/app_backup_provider.dart
+--- a/lib/providers/app_backup_provider.dart
++++ b/lib/providers/app_backup_provider.dart
+@@ -26,6 +26,7 @@
+ import 'package:mornye/services/backup_service.dart';
+ import 'package:mornye/services/history_database.dart';
+ import 'package:mornye/services/learning_backup.dart';
++import 'package:mornye/services/notification_controls_prefs.dart';
+ import 'package:mornye/services/song_bpm.dart' show SongBpmStore;
+ import 'package:mornye/services/song_gain_store.dart';
+ import 'package:mornye/services/song_tempo_store.dart';
+@@ -99,6 +100,8 @@
+   return {
+     if (settings) ...{
+       themeBackupKey: ?ThemeNotifier.exportStored(prefs),
++      NotificationControlsPrefs.backupKey:
++          NotificationControlsPrefs.exportBackup(prefs),
+       SongTempoStore.backupKey: ?await SongTempoStore.instance.exportJson(),
+       SongGainStore.backupKey: ?await SongGainStore.instance.exportJson(),
+       SongBpmStore.backupKey: ?await SongBpmStore.instance.exportJson(),
+@@ -187,6 +190,8 @@
+     DesktopBindings.prefsKey: desktopBindings.restoreFromBackup,
+     themeBackupKey: (saved) =>
+         read(themeProvider.notifier).restoreFromBackup(saved),
++    NotificationControlsPrefs.backupKey:
++        NotificationControlsPrefs.restoreFromBackup,
+     EqualizerController.storageKey: (saved) =>
+         read(equalizerProvider.notifier).restoreFromBackup(saved),
+     EqualizerController.outputsStorageKey: (saved) =>
 diff --git a/lib/providers/playback_notification_provider.dart b/lib/providers/playback_notification_provider.dart
 --- a/lib/providers/playback_notification_provider.dart
 +++ b/lib/providers/playback_notification_provider.dart
@@ -710,7 +739,9 @@ diff --git a/lib/services/notification_controls_prefs.dart b/lib/services/notifi
 new file mode 100644
 --- /dev/null
 +++ b/lib/services/notification_controls_prefs.dart
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,154 @@
++import 'dart:convert';
++
 +import 'package:flutter/foundation.dart';
 +import 'package:flutter_riverpod/flutter_riverpod.dart';
 +import 'package:shared_preferences/shared_preferences.dart';
@@ -741,6 +772,7 @@ new file mode 100644
 +  NotificationControlsPrefs._();
 +
 +  static const String _prefsKey = 'mornye_notification_controls_v1';
++  static const String backupKey = _prefsKey;
 +  static const int maxControls = 5;
 +  static const int minControls = 2;
 +
@@ -775,21 +807,26 @@ new file mode 100644
 +    return List<NotificationControlId>.unmodifiable(result);
 +  }
 +
-+  static List<NotificationControlId> load(SharedPreferences prefs) {
-+    final stored = prefs.getStringList(_prefsKey);
-+    if (stored == null || stored.isEmpty) {
-+      return current;
-+    }
++  static List<NotificationControlId> _parseNames(Iterable<Object?> names) {
 +    final parsed = <NotificationControlId>[];
-+    for (final name in stored) {
++    for (final entry in names) {
++      if (entry is! String) continue;
 +      for (final value in NotificationControlId.values) {
-+        if (value.name == name) {
++        if (value.name == entry) {
 +          parsed.add(value);
 +          break;
 +        }
 +      }
 +    }
-+    final clean = sanitize(parsed);
++    return parsed;
++  }
++
++  static List<NotificationControlId> load(SharedPreferences prefs) {
++    final stored = prefs.getStringList(_prefsKey);
++    if (stored == null || stored.isEmpty) {
++      return current;
++    }
++    final clean = sanitize(_parseNames(stored));
 +    notifier.value = clean;
 +    return clean;
 +  }
@@ -805,6 +842,29 @@ new file mode 100644
 +  }
 +
 +  static Future<void> reset() => save(defaultNotificationControls);
++
++  /// Encodes the stored (or active) notification button layout for backups.
++  static String exportBackup(SharedPreferences prefs) {
++    final stored = prefs.getStringList(_prefsKey);
++    final controls = stored != null && stored.isNotEmpty
++        ? sanitize(_parseNames(stored))
++        : current;
++    return jsonEncode([for (final id in controls) id.name]);
++  }
++
++  /// Restores notification buttons from a backup entry, ignoring damaged data.
++  static Future<void> restoreFromBackup(String saved) async {
++    final Object? decoded;
++    try {
++      decoded = jsonDecode(saved);
++    } on FormatException {
++      return;
++    }
++    if (decoded is! List) return;
++    final parsed = _parseNames(decoded);
++    if (parsed.isEmpty) return;
++    await save(parsed);
++  }
 +}
 +
 +class NotificationControlsNotifier extends Notifier<List<NotificationControlId>> {
