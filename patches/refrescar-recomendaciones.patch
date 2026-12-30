@@ -307,7 +307,7 @@ diff --git a/lib/screens/home_tab.dart b/lib/screens/home_tab.dart
                    child: CustomScrollView(
                      controller: _homeScrollController,
                      physics: hasFirstHome && _firstHolds
-@@ -1369,22 +1374,25 @@
+@@ -1369,6 +1374,12 @@
                          _HomeCoversHeader(greeting: greeting)
                        else
                          _buildHeaderSliver(greeting: greeting),
@@ -320,13 +320,7 @@ diff --git a/lib/screens/home_tab.dart b/lib/screens/home_tab.dart
                        if (firstDesk && greeting != null)
                          SliverToBoxAdapter(
                            child: _HomeReadingLine(greeting: greeting),
-                         ),
-                       if (_showsHome)
-                         SteadySliverBox(
-                           child: firstDesk
-                               ? const HomeFirstEntrance(
-                                   delay: .3,
-                                   child: _HomeStatusLine(),
+@@ -1382,9 +1393,6 @@
                                  )
                                : const _HomeStatusLine(),
                          ),

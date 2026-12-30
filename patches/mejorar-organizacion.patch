@@ -1,0 +1,844 @@
+diff --git a/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt b/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt
+--- a/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt
++++ b/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt
+@@ -176,6 +176,7 @@
+         "isSafTreeAccessible",
+         "probeSafTreeReadAccess",
+         "safDelete",
++        "safRemoveEmptyDirs",
+         "safStat",
+         "resolveSafFile",
+         "inspectSafFiles",
+@@ -760,6 +761,7 @@
+                         "probeSafTreeReadAccess" -> handleProbeSafTreeReadAccess(call, result)
+                         "isSafTreeAccessible" -> handleIsSafTreeAccessible(call, result)
+                         "safDelete" -> handleSafDelete(call, result)
++                        "safRemoveEmptyDirs" -> handleSafRemoveEmptyDirs(call, result)
+                         "safStat" -> handleSafStat(call, result)
+                         "resolveSafFile" -> handleResolveSafFile(call, result)
+                         "inspectSafFiles" -> handleInspectSafFiles(call, result)
+diff --git a/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt b/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
+--- a/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
++++ b/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
+@@ -145,6 +145,62 @@
+     result.success(deleted)
+ }
+ 
++internal suspend fun MainActivity.handleSafRemoveEmptyDirs(call: MethodCall, result: MethodChannel.Result) {
++    val treeUriStr = call.argument<String>("tree_uri") ?: ""
++    val deletedCount = withContext(Dispatchers.IO) {
++        if (treeUriStr.isBlank()) return@withContext 0
++        val treeUri = Uri.parse(treeUriStr)
++        val root = DocumentFile.fromTreeUri(this@handleSafRemoveEmptyDirs, treeUri)
++            ?: return@withContext 0
++        val visited = mutableSetOf<String>()
++        var removed = 0
++
++        fun prune(dir: DocumentFile, isRoot: Boolean): Boolean {
++            val uriKey = dir.uri.toString()
++            if (!visited.add(uriKey) || visited.size > 10000) return false
++            val children = try {
++                listSafChildrenOrThrow(dir, includeLastModified = false)
++            } catch (_: Exception) {
++                return false
++            }
++            var hasRemaining = false
++            for (child in children) {
++                if (child.isDirectory) {
++                    if (!prune(child.doc, isRoot = false)) {
++                        hasRemaining = true
++                    }
++                } else {
++                    // Strictly 100% empty: any file (including hidden/.nomedia) keeps the folder.
++                    hasRemaining = true
++                }
++            }
++            if (isRoot || hasRemaining) return false
++            // Re-verify right before deleting so a newly created file is never affected.
++            val checkAgain = try {
++                listSafChildrenOrThrow(dir, includeLastModified = false)
++            } catch (_: Exception) {
++                return false
++            }
++            if (checkAgain.isNotEmpty()) return false
++            val deleted = try {
++                DocumentsContract.deleteDocument(contentResolver, dir.uri)
++            } catch (_: Exception) {
++                try {
++                    dir.delete()
++                } catch (_: Exception) {
++                    false
++                }
++            }
++            if (deleted) removed++
++            return deleted
++        }
++
++        prune(root, isRoot = true)
++        removed
++    }
++    result.success(deletedCount)
++}
++
+ internal suspend fun MainActivity.handleSafStat(call: MethodCall, result: MethodChannel.Result) {
+     val uriStr = call.argument<String>("uri") ?: ""
+     val response = withContext(Dispatchers.IO) {
+diff --git a/lib/providers/download_queue_provider.dart b/lib/providers/download_queue_provider.dart
+--- a/lib/providers/download_queue_provider.dart
++++ b/lib/providers/download_queue_provider.dart
+@@ -91,6 +91,7 @@
+     show HistoryLookupRequest, HistoryBatchLookupRequest;
+ export 'package:mornye/services/library_reorganizer.dart'
+     show
++        LibraryReorganizationFailure,
+         LibraryReorganizationMove,
+         LibraryReorganizationPlan,
+         LibraryReorganizationResult;
+diff --git a/lib/providers/download_queue_provider_reorganize.dart b/lib/providers/download_queue_provider_reorganize.dart
+--- a/lib/providers/download_queue_provider_reorganize.dart
++++ b/lib/providers/download_queue_provider_reorganize.dart
+@@ -306,6 +306,32 @@
+       }
+       if (_queueProcessingGate.leave() && ref.mounted) {
+         Future.microtask(_processQueue);
++      }
++    }
++  }
++
++  /// Removes strictly 100% empty folders left behind in the download folder.
++  Future<int> cleanEmptyLibraryFolders(LibraryReorganizationPlan plan) async {
++    String? scope;
++    if (!plan.safMode) {
++      try {
++        scope = await PlatformBridge.acquireDownloadDirectory(plan.root);
++      } catch (e) {
++        _log.w('Could not acquire download folder access: $e');
++      }
++    }
++    try {
++      return await LibraryReorganizer().removeEmptyDirectories(
++        plan.root,
++        safMode: plan.safMode,
++      );
++    } finally {
++      if (scope != null && scope.isNotEmpty) {
++        try {
++          await PlatformBridge.releaseDownloadDirectory(scope);
++        } catch (e) {
++          _log.w('Failed to release download folder access: $e');
++        }
+       }
+     }
+   }
+diff --git a/lib/screens/settings/files_settings_page.dart b/lib/screens/settings/files_settings_page.dart
+--- a/lib/screens/settings/files_settings_page.dart
++++ b/lib/screens/settings/files_settings_page.dart
+@@ -1,6 +1,7 @@
+ import 'dart:async';
+ import 'dart:io';
+ import 'package:flutter/foundation.dart';
++import 'package:flutter/services.dart';
+ import 'package:material_ui/material_ui.dart';
+ import 'package:material_3_expressive/material_3_expressive.dart';
+ import 'package:mornye/theme/app_tokens.dart';
+diff --git a/lib/screens/settings/files_settings_page_reorganize.dart b/lib/screens/settings/files_settings_page_reorganize.dart
+--- a/lib/screens/settings/files_settings_page_reorganize.dart
++++ b/lib/screens/settings/files_settings_page_reorganize.dart
+@@ -47,21 +47,28 @@
+   final ready = plan;
+ 
+   if (ready.isEmpty) {
+-    await showAppDialog<void>(
++    final cleanEmpty = await showAppDialog<bool>(
+       context: context,
+       builder: (ctx) => AppAlertDialog(
+         title: Text(ctx.l10n.reorganizeLibraryNothingTitle),
+         content: Text(_nothingToReorganize(ctx.l10n, ready)),
+         actions: [
+           AppDialogAction(
++            onPressed: () => Navigator.pop(ctx, true),
++            child: const Text('Limpiar carpetas vacías'),
++          ),
++          AppDialogAction(
+             filled: true,
+             isDefault: true,
+-            onPressed: () => Navigator.pop(ctx),
++            onPressed: () => Navigator.pop(ctx, false),
+             child: Text(ctx.l10n.dialogDone),
+           ),
+         ],
+       ),
+     );
++    if (cleanEmpty == true && context.mounted) {
++      await _cleanEmptyFoldersWithFeedback(context, ref, ready);
++    }
+     return;
+   }
+ 
+@@ -117,7 +124,12 @@
+   if (plan == null || !context.mounted) return;
+   final ready = plan;
+   if (ready.isEmpty) {
+-    await flow.step<void>((_) => _NothingToReorganizePage(plan: ready)).ask();
++    final cleanEmpty = await flow
++        .step<bool>((_) => _NothingToReorganizePage(plan: ready))
++        .ask();
++    if (cleanEmpty == true && context.mounted) {
++      await _cleanEmptyFoldersWithFeedback(context, ref, ready);
++    }
+     return;
+   }
+   final confirmed = await flow
+@@ -159,6 +171,7 @@
+   final container = ProviderScope.containerOf(context, listen: false);
+   try {
+     var told = false;
++    LibraryReorganizationResult? completedResult;
+     final message = await BatchProgressDialog.run(
+       context: context,
+       title: l10n.reorganizeLibraryMoving,
+@@ -175,6 +188,7 @@
+           onProgress: (done, move) =>
+               work.update(current: done, detail: move.trackName),
+         );
++        completedResult = result;
+         await history.reloadFromStorage();
+         await library.reloadFromStorage();
+         await collections.reloadFromDatabase();
+@@ -191,6 +205,11 @@
+     if (!told && navigator.mounted) {
+       showAppSnackBar(navigator.context, content: Text(message));
+     }
++    if (completedResult != null &&
++        completedResult!.failures.isNotEmpty &&
++        navigator.mounted) {
++      await _showReorganizeFailuresDialog(navigator.context, completedResult!);
++    }
+   } catch (error) {
+     if (context.mounted) _sayReorganizeFailed(context, error);
+   }
+@@ -204,12 +223,116 @@
+   int total,
+ ) {
+   final failed = result.failed + result.missing;
+-  if (result.cancelled) {
+-    return l10n.reorganizeLibraryStopped(result.moved, total, failed);
+-  }
+-  return failed == 0
++  final base = result.cancelled
++      ? l10n.reorganizeLibraryStopped(result.moved, total, failed)
++      : failed == 0
+       ? l10n.reorganizeLibraryDone(result.moved, total)
+       : l10n.reorganizeLibraryDoneWithFailures(result.moved, total, failed);
++  if (result.removedEmptyDirs <= 0) return base;
++  final folders = result.removedEmptyDirs == 1
++      ? '1 carpeta vacía eliminada'
++      : '${result.removedEmptyDirs} carpetas vacías eliminadas';
++  return '$base · $folders';
++}
++
++Future<void> _cleanEmptyFoldersWithFeedback(
++  BuildContext context,
++  WidgetRef ref,
++  LibraryReorganizationPlan plan,
++) async {
++  final queue = ref.read(downloadQueueProvider.notifier);
++  try {
++    final removed = await queue.cleanEmptyLibraryFolders(plan);
++    if (!context.mounted) return;
++    final text = removed == 0
++        ? 'No se encontraron carpetas 100% vacías'
++        : removed == 1
++        ? 'Se eliminó 1 carpeta vacía'
++        : 'Se eliminaron $removed carpetas vacías';
++    showAppSnackBar(context, content: Text(text));
++  } catch (error) {
++    if (context.mounted) _sayReorganizeFailed(context, error);
++  }
++}
++
++Future<void> _showReorganizeFailuresDialog(
++  BuildContext context,
++  LibraryReorganizationResult result,
++) async {
++  final failures = result.failures;
++  final reportText = [
++    for (final f in failures)
++      '• ${f.trackName}\n  Origen: ${f.sourcePath}\n  Destino: ${f.targetPath}\n  Motivo: ${f.reason}',
++  ].join('\n\n');
++
++  await showAppDialog<void>(
++    context: context,
++    builder: (ctx) {
++      final theme = Theme.of(ctx);
++      final colorScheme = theme.colorScheme;
++      final pathStyle = theme.textTheme.bodySmall?.copyWith(
++        fontFamily: 'monospace',
++        color: colorScheme.onSurfaceVariant,
++      );
++      return AppAlertDialog(
++        title: Text(
++          failures.length == 1
++              ? '1 canción no se pudo mover'
++              : '${failures.length} canciones no se pudieron mover',
++        ),
++        content: ConstrainedBox(
++          constraints: const BoxConstraints(maxHeight: 380),
++          child: SingleChildScrollView(
++            child: Column(
++              mainAxisSize: MainAxisSize.min,
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                for (var i = 0; i < failures.length; i++) ...[
++                  if (i > 0) const Divider(height: 20),
++                  Text(
++                    failures[i].trackName,
++                    style: theme.textTheme.titleSmall?.copyWith(
++                      fontWeight: FontWeight.w600,
++                    ),
++                  ),
++                  const SizedBox(height: 4),
++                  Text('Origen: ${failures[i].sourcePath}', style: pathStyle),
++                  Text('Destino: ${failures[i].targetPath}', style: pathStyle),
++                  const SizedBox(height: 4),
++                  Text(
++                    failures[i].reason,
++                    style: theme.textTheme.bodySmall?.copyWith(
++                      color: colorScheme.error,
++                    ),
++                  ),
++                ],
++              ],
++            ),
++          ),
++        ),
++        actions: [
++          AppDialogAction(
++            onPressed: () async {
++              await Clipboard.setData(ClipboardData(text: reportText));
++              if (ctx.mounted) {
++                showAppSnackBar(
++                  ctx,
++                  content: const Text('Detalle copiado al portapapeles'),
++                );
++              }
++            },
++            child: const Text('Copiar detalle'),
++          ),
++          AppDialogAction(
++            filled: true,
++            isDefault: true,
++            onPressed: () => Navigator.pop(ctx),
++            child: Text(ctx.l10n.dialogDone),
++          ),
++        ],
++      );
++    },
++  );
+ }
+ 
+ String _nothingToReorganize(
+@@ -248,11 +371,19 @@
+               ),
+             ),
+             SizedBox(height: tokens.gapLg),
++            OutlinedButton(
++              style: OutlinedButton.styleFrom(
++                minimumSize: const Size.fromHeight(48),
++              ),
++              onPressed: () => Navigator.pop(context, true),
++              child: const Text('Limpiar carpetas vacías'),
++            ),
++            SizedBox(height: tokens.gapSm),
+             FilledButton(
+               style: FilledButton.styleFrom(
+                 minimumSize: const Size.fromHeight(56),
+               ),
+-              onPressed: () => Navigator.pop(context),
++              onPressed: () => Navigator.pop(context, false),
+               child: Text(l10n.dialogDone),
+             ),
+           ],
+diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorganizer.dart
+--- a/lib/services/library_reorganizer.dart
++++ b/lib/services/library_reorganizer.dart
+@@ -96,18 +96,38 @@
+   bool get isEmpty => moves.isEmpty;
+ }
+ 
++class LibraryReorganizationFailure {
++  const LibraryReorganizationFailure({
++    required this.trackName,
++    required this.sourcePath,
++    required this.targetPath,
++    required this.reason,
++    this.missing = false,
++  });
++
++  final String trackName;
++  final String sourcePath;
++  final String targetPath;
++  final String reason;
++  final bool missing;
++}
++
+ class LibraryReorganizationResult {
+   const LibraryReorganizationResult({
+     this.moved = 0,
+     this.failed = 0,
+     this.missing = 0,
+     this.cancelled = false,
++    this.removedEmptyDirs = 0,
++    this.failures = const [],
+   });
+ 
+   final int moved;
+   final int failed;
+   final int missing;
+   final bool cancelled;
++  final int removedEmptyDirs;
++  final List<LibraryReorganizationFailure> failures;
+ }
+ 
+ String joinRelativeLibraryPath(String dir, String name) =>
+@@ -192,6 +212,8 @@
+     required this.createUnique,
+     required this.delete,
+     required this.resolve,
++    this.exists = PlatformBridge.safExists,
++    this.removeEmptyDirs = PlatformBridge.safRemoveEmptyDirs,
+   });
+ 
+   static const platform = LibraryReorganizerSafOps(
+@@ -199,6 +221,8 @@
+     createUnique: _createUniqueSafFile,
+     delete: PlatformBridge.safDelete,
+     resolve: _resolveSafFile,
++    exists: PlatformBridge.safExists,
++    removeEmptyDirs: PlatformBridge.safRemoveEmptyDirs,
+   );
+ 
+   final Future<String?> Function(String uri) copyToTemp;
+@@ -219,6 +243,8 @@
+     required String fileName,
+   })
+   resolve;
++  final Future<bool> Function(String uri) exists;
++  final Future<int> Function(String treeUri) removeEmptyDirs;
+ 
+   static Future<({String uri, String fileName})?> _createUniqueSafFile({
+     required String treeUri,
+@@ -257,6 +283,8 @@
+ 
+ enum _Outcome { moved, failed, missing }
+ 
++typedef _MoveReport = ({_Outcome outcome, String? reason});
++
+ enum _Recorded { none, partial, complete }
+ 
+ String _audioMimeType(String fileName) =>
+@@ -336,6 +364,7 @@
+     var missing = 0;
+     var cancelled = false;
+     final vacatedDirs = <String>{};
++    final failures = <LibraryReorganizationFailure>[];
+ 
+     for (var i = 0; i < plan.moves.length; i++) {
+       if (isCancelled?.call() == true) {
+@@ -345,19 +374,55 @@
+       final move = plan.moves[i];
+       onProgress?.call(i + 1, move);
+       try {
+-        final outcome = plan.safMode
++        final report = plan.safMode
+             ? await _moveSaf(plan.root, move)
+             : await _moveLocal(plan.root, move, vacatedDirs);
+-        switch (outcome) {
++        switch (report.outcome) {
+           case _Outcome.moved:
+             moved++;
+           case _Outcome.failed:
+             failed++;
++            final reason =
++                report.reason ?? 'Error desconocido al mover el archivo';
++            failures.add(
++              LibraryReorganizationFailure(
++                trackName: move.trackName,
++                sourcePath: move.sourceDisplayPath,
++                targetPath: move.targetDisplayPath,
++                reason: reason,
++              ),
++            );
++            _log.w(
++              'Failed to move ${move.sourceDisplayPath} → '
++              '${move.targetDisplayPath}: $reason',
++            );
+           case _Outcome.missing:
+             missing++;
++            final reason =
++                report.reason ?? 'El archivo original no se encontró';
++            failures.add(
++              LibraryReorganizationFailure(
++                trackName: move.trackName,
++                sourcePath: move.sourceDisplayPath,
++                targetPath: move.targetDisplayPath,
++                reason: reason,
++                missing: true,
++              ),
++            );
++            _log.w(
++              'Missing file during reorganize: ${move.sourceDisplayPath}: $reason',
++            );
+         }
+       } catch (error, stackTrace) {
+         failed++;
++        failures.add(
++          LibraryReorganizationFailure(
++            trackName: move.trackName,
++            sourcePath: move.sourceDisplayPath,
++            targetPath: move.targetDisplayPath,
++            reason: '$error',
++          ),
++        );
+         _log.e(
+           'Failed to move ${move.sourceDisplayPath} → '
+           '${move.targetDisplayPath}: $error',
+@@ -367,18 +432,22 @@
+       }
+     }
+ 
+-    if (!plan.safMode) {
+-      await _removeEmptyDirectories(plan.root, vacatedDirs);
+-    }
++    final removedEmptyDirs = await removeEmptyDirectories(
++      plan.root,
++      safMode: plan.safMode,
++      hintDirs: vacatedDirs,
++    );
+     _log.i(
+       'Reorganized library: moved=$moved failed=$failed missing=$missing '
+-      'cancelled=$cancelled',
++      'removedEmptyDirs=$removedEmptyDirs cancelled=$cancelled',
+     );
+     return LibraryReorganizationResult(
+       moved: moved,
+       failed: failed,
+       missing: missing,
+       cancelled: cancelled,
++      removedEmptyDirs: removedEmptyDirs,
++      failures: List.unmodifiable(failures),
+     );
+   }
+ 
+@@ -426,13 +495,18 @@
+ 
+   // Local storage
+ 
+-  Future<_Outcome> _moveLocal(
++  Future<_MoveReport> _moveLocal(
+     String root,
+     LibraryReorganizationMove move,
+     Set<String> vacatedDirs,
+   ) async {
+     final source = File(move.sourcePath);
+-    if (!await source.exists()) return _Outcome.missing;
++    if (!await source.exists()) {
++      return (
++        outcome: _Outcome.missing,
++        reason: 'El archivo original ya no existe en el almacenamiento',
++      );
++    }
+     final originalStat = await source.stat();
+ 
+     final targetDir = p.joinAll([
+@@ -462,28 +536,49 @@
+       if (recorded == _Recorded.none) {
+         await target.delete();
+         vacatedDirs.add(p.dirname(plainWindowsPath(newPath)));
+-      }
+-      return _Outcome.failed;
++        return (
++          outcome: _Outcome.failed,
++          reason:
++              'No se encontró el registro en el historial ni en la biblioteca local',
++        );
++      }
++      return (
++        outcome: _Outcome.failed,
++        reason:
++            'Error parcial al actualizar la ruta en la base de datos; se conservaron ambas copias',
++      );
+     }
+     final currentStat = await source.stat();
+     if (currentStat.size != originalStat.size ||
+         currentStat.modified != originalStat.modified) {
+       _log.w('Source changed during reorganization; retaining both copies');
+-      return _Outcome.failed;
+-    }
+-    // Sidecars are optional, but never overwrite another song's lyrics.
++      return (
++        outcome: _Outcome.failed,
++        reason: 'El archivo cambió mientras se movía; se conservaron ambas copias',
++      );
++    }
++    // Sidecars are optional; never fail an already-moved song over a duplicate .lrc.
+     if (await oldLyrics.exists()) {
+-      try {
+-        await _copyExclusive(oldLyrics, File(newLyricsPath));
+-        await oldLyrics.delete();
+-      } catch (e) {
+-        _log.w('Kept original lyrics sidecar for ${move.sourcePath}: $e');
+-        return _Outcome.failed;
++      final newLyrics = File(newLyricsPath);
++      final sameLyricsPath =
++          p.normalize(plainWindowsPath(oldLyrics.path)).toLowerCase() ==
++          p.normalize(plainWindowsPath(newLyrics.path)).toLowerCase();
++      if (!sameLyricsPath) {
++        try {
++          if (await newLyrics.exists()) {
++            await oldLyrics.delete();
++          } else {
++            await _copyExclusive(oldLyrics, newLyrics);
++            await oldLyrics.delete();
++          }
++        } catch (e) {
++          _log.w('Kept original lyrics sidecar for ${move.sourcePath}: $e');
++        }
+       }
+     }
+     await source.delete();
+     vacatedDirs.add(p.dirname(plainWindowsPath(source.path)));
+-    return _Outcome.moved;
++    return (outcome: _Outcome.moved, reason: null);
+   }
+ 
+   Future<File> _copyUnique(File source, String path) async {
+@@ -525,13 +620,53 @@
+     }
+   }
+ 
+-  /// Deletes folders emptied by the move, walking up but never past [root].
+-  Future<void> _removeEmptyDirectories(String root, Set<String> dirs) async {
++  /// Deletes strictly 100% empty folders inside [root] (both SAF and local
++  /// storage), walking bottom-up and never removing [root] itself.
++  Future<int> removeEmptyDirectories(
++    String root, {
++    required bool safMode,
++    Set<String> hintDirs = const {},
++  }) async {
++    if (root.trim().isEmpty) return 0;
++    if (safMode) {
++      try {
++        return await saf.removeEmptyDirs(root);
++      } catch (e) {
++        _log.w('Could not clean empty SAF folders: $e');
++        return 0;
++      }
++    }
++    return _removeLocalEmptyDirectories(root, hintDirs);
++  }
++
++  Future<int> _removeLocalEmptyDirectories(
++    String root,
++    Set<String> hintDirs,
++  ) async {
+     final normalizedRoot = p.normalize(plainWindowsPath(root));
+-    // Deepest first so parents are checked after their children.
+-    final ordered =
+-        dirs.map((dir) => p.normalize(plainWindowsPath(dir))).toSet().toList()
+-          ..sort((a, b) => b.length.compareTo(a.length));
++    final rootDir = Directory(normalizedRoot);
++    if (!await rootDir.exists()) return 0;
++
++    final candidates = <String>{
++      for (final dir in hintDirs) p.normalize(plainWindowsPath(dir)),
++    };
++    try {
++      await for (final entity in rootDir.list(
++        recursive: true,
++        followLinks: false,
++      )) {
++        if (entity is Directory) {
++          candidates.add(p.normalize(plainWindowsPath(entity.path)));
++        }
++      }
++    } catch (e) {
++      _log.d('Could not list all folders under $normalizedRoot: $e');
++    }
++
++    var removed = 0;
++    // Deepest first so parents become empty after their children are removed.
++    final ordered = candidates.toList()
++      ..sort((a, b) => b.length.compareTo(a.length));
+     for (final start in ordered) {
+       var current = start;
+       while (p.isWithin(normalizedRoot, current)) {
+@@ -543,6 +678,7 @@
+           }
+           if (!await dir.list(followLinks: false).isEmpty) break;
+           await dir.delete();
++          removed++;
+         } catch (e) {
+           _log.d('Leaving folder $current in place: $e');
+           break;
+@@ -550,16 +686,32 @@
+         current = p.dirname(current);
+       }
+     }
++    return removed;
+   }
+ 
+   // Storage Access Framework (Android)
+ 
+-  Future<_Outcome> _moveSaf(
++  Future<_MoveReport> _moveSaf(
+     String treeUri,
+     LibraryReorganizationMove move,
+   ) async {
+     final tempPath = await saf.copyToTemp(move.sourcePath);
+-    if (tempPath == null) return _Outcome.failed;
++    if (tempPath == null) {
++      final stillExists = await saf.exists(move.sourcePath).catchError(
++        (_) => false,
++      );
++      if (!stillExists) {
++        return (
++          outcome: _Outcome.missing,
++          reason:
++              'El archivo original ya no existe o se perdió el permiso de acceso (SAF)',
++        );
++      }
++      return (
++        outcome: _Outcome.failed,
++        reason: 'No se pudo leer o copiar el archivo original desde Android (SAF)',
++      );
++    }
+     final ({String uri, String fileName})? created;
+     try {
+       created = await saf.createUnique(
+@@ -570,10 +722,22 @@
+         srcPath: tempPath,
+       );
+     } finally {
+-      await File(tempPath).delete();
+-    }
+-    if (created == null || created.uri == move.sourcePath) {
+-      return _Outcome.failed;
++      try {
++        await File(tempPath).delete();
++      } catch (_) {}
++    }
++    if (created == null) {
++      return (
++        outcome: _Outcome.failed,
++        reason:
++            'No se pudo crear el archivo en la carpeta destino (verifica espacio o caracteres del nombre)',
++      );
++    }
++    if (created.uri == move.sourcePath) {
++      return (
++        outcome: _Outcome.failed,
++        reason: 'El destino generado coincide exactamente con el archivo original',
++      );
+     }
+     final recorded = await _recordNewPath(
+       move,
+@@ -582,14 +746,30 @@
+       safRelativeDir: move.targetRelativeDir,
+     );
+     if (recorded != _Recorded.complete) {
+-      if (recorded == _Recorded.none) await saf.delete(created.uri);
+-      return _Outcome.failed;
+-    }
+-    if (!await _moveSafLyrics(treeUri, move, created.fileName)) {
+-      return _Outcome.failed;
+-    }
+-    if (!await saf.delete(move.sourcePath)) return _Outcome.failed;
+-    return _Outcome.moved;
++      if (recorded == _Recorded.none) {
++        await saf.delete(created.uri);
++        return (
++          outcome: _Outcome.failed,
++          reason:
++              'No se encontró el registro en el historial ni en la biblioteca local',
++        );
++      }
++      return (
++        outcome: _Outcome.failed,
++        reason:
++            'Error parcial al actualizar la ruta en la base de datos; se conservaron ambas copias',
++      );
++    }
++    // Sidecars are optional; never abort deleting the moved audio over a .lrc.
++    await _moveSafLyrics(treeUri, move, created.fileName);
++    if (!await saf.delete(move.sourcePath)) {
++      return (
++        outcome: _Outcome.failed,
++        reason:
++            'Se copió al destino pero Android no permitió borrar el archivo original',
++      );
++    }
++    return (outcome: _Outcome.moved, reason: null);
+   }
+ 
+   Future<bool> _moveSafLyrics(
+@@ -605,19 +785,32 @@
+         fileName: lyricsSidecarName(move.sourceFileName),
+       );
+       if (oldUri == null) return true;
++      final targetLyricsName = lyricsSidecarName(newAudioName);
++      final existingTargetUri = await saf.resolve(
++        treeUri: treeUri,
++        relativeDir: move.targetRelativeDir,
++        fileName: targetLyricsName,
++      );
++      if (existingTargetUri != null) {
++        if (existingTargetUri != oldUri) {
++          await saf.delete(oldUri);
++        }
++        return true;
++      }
+       tempPath = await saf.copyToTemp(oldUri);
+       if (tempPath == null) return false;
+       final created = await saf.createUnique(
+         treeUri: treeUri,
+         relativeDir: move.targetRelativeDir,
+-        fileName: lyricsSidecarName(newAudioName),
++        fileName: targetLyricsName,
+         mimeType: 'application/octet-stream',
+         srcPath: tempPath,
+       );
+       if (created == null) return false;
+-      if (created.fileName != lyricsSidecarName(newAudioName)) {
++      if (created.fileName != targetLyricsName) {
+         await saf.delete(created.uri);
+-        return false;
++        await saf.delete(oldUri);
++        return true;
+       }
+       return await saf.delete(oldUri);
+     } catch (e) {
+diff --git a/lib/services/platform_bridge.dart b/lib/services/platform_bridge.dart
+--- a/lib/services/platform_bridge.dart
++++ b/lib/services/platform_bridge.dart
+@@ -1376,6 +1376,20 @@
+   static Future<bool> safDelete(String uri) =>
+       _invokeAs('safDelete', {'uri': uri});
+ 
++  /// Deletes strictly 100% empty subdirectories inside [treeUri], never
++  /// removing the root tree itself. Returns how many folders were removed.
++  static Future<int> safRemoveEmptyDirs(String treeUri) async {
++    if (treeUri.trim().isEmpty) return 0;
++    try {
++      return await _channel.invokeMethod<int>('safRemoveEmptyDirs', {
++            'tree_uri': treeUri,
++          }) ??
++          0;
++    } catch (_) {
++      return 0;
++    }
++  }
++
+   static Future<Map<String, dynamic>> safStat(String uri) {
+     return _invokeMap('safStat', {'uri': uri});
+   }

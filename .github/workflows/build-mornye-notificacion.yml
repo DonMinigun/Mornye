@@ -41,7 +41,7 @@ jobs:
       - name: Apply custom Mornye patches
         run: |
           set -euo pipefail
-          for p in patches/botones-notificacion.patch patches/refrescar-recomendaciones.patch; do
+          for p in patches/botones-notificacion.patch patches/refrescar-recomendaciones.patch patches/mejorar-organizacion.patch; do
             if [ ! -f "$p" ]; then
               echo "ERROR: No se encontro $p" >&2
               exit 1
