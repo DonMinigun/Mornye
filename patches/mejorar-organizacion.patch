@@ -1,30 +1,36 @@
 diff --git a/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt b/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt
 --- a/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt
 +++ b/android/app/src/main/kotlin/com/zarz/mornye/MainActivity.kt
-@@ -176,6 +176,9 @@
+@@ -176,6 +176,12 @@
          "isSafTreeAccessible",
          "probeSafTreeReadAccess",
          "safDelete",
 +        "safRemoveEmptyDirs",
 +        "safMoveLyricsBesideAudio",
 +        "safSyncOrphanLrc",
++        "safSyncLyricsAndCleanEmpty",
++        "safMaintenanceProgress",
++        "safCancelMaintenance",
          "safStat",
          "resolveSafFile",
          "inspectSafFiles",
-@@ -760,6 +763,9 @@
+@@ -760,6 +766,12 @@
                          "probeSafTreeReadAccess" -> handleProbeSafTreeReadAccess(call, result)
                          "isSafTreeAccessible" -> handleIsSafTreeAccessible(call, result)
                          "safDelete" -> handleSafDelete(call, result)
 +                        "safRemoveEmptyDirs" -> handleSafRemoveEmptyDirs(call, result)
 +                        "safMoveLyricsBesideAudio" -> handleSafMoveLyricsBesideAudio(call, result)
 +                        "safSyncOrphanLrc" -> handleSafSyncOrphanLrc(call, result)
++                        "safSyncLyricsAndCleanEmpty" -> handleSafSyncLyricsAndCleanEmpty(call, result)
++                        "safMaintenanceProgress" -> handleSafMaintenanceProgress(call, result)
++                        "safCancelMaintenance" -> handleSafCancelMaintenance(call, result)
                          "safStat" -> handleSafStat(call, result)
                          "resolveSafFile" -> handleResolveSafFile(call, result)
                          "inspectSafFiles" -> handleInspectSafFiles(call, result)
 diff --git a/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt b/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
 --- a/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
 +++ b/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
-@@ -145,6 +145,320 @@
+@@ -145,6 +145,535 @@
      result.success(deleted)
  }
  
@@ -342,6 +348,221 @@ diff --git a/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
 +    result.success(movedCount)
 +}
 +
++private object SafMaintenanceState {
++    @Volatile var running: Boolean = false
++    @Volatile var cancelled: Boolean = false
++    @Volatile var percent: Int = 0
++    @Volatile var detail: String = ""
++
++    fun start(initialDetail: String) {
++        cancelled = false
++        percent = 1
++        detail = initialDetail
++        running = true
++    }
++
++    fun update(pct: Int, text: String) {
++        val clamped = pct.coerceIn(1, 100)
++        if (clamped > percent) percent = clamped
++        detail = text
++    }
++
++    fun finish() {
++        running = false
++    }
++}
++
++private data class SafVisitedDir(
++    val doc: DocumentFile,
++    val depth: Int,
++    val name: String,
++)
++
++internal suspend fun MainActivity.handleSafMaintenanceProgress(
++    @Suppress("UNUSED_PARAMETER") call: MethodCall,
++    result: MethodChannel.Result,
++) {
++    result.success(
++        mapOf(
++            "running" to SafMaintenanceState.running,
++            "percent" to SafMaintenanceState.percent,
++            "detail" to SafMaintenanceState.detail,
++        ),
++    )
++}
++
++internal suspend fun MainActivity.handleSafCancelMaintenance(
++    @Suppress("UNUSED_PARAMETER") call: MethodCall,
++    result: MethodChannel.Result,
++) {
++    SafMaintenanceState.cancelled = true
++    result.success(true)
++}
++
++internal suspend fun MainActivity.handleSafSyncLyricsAndCleanEmpty(
++    call: MethodCall,
++    result: MethodChannel.Result,
++) {
++    val treeUriStr = call.argument<String>("tree_uri") ?: ""
++    val summary = withContext(Dispatchers.IO) {
++        SafMaintenanceState.start("Analizando carpetas...")
++        try {
++            if (treeUriStr.isBlank()) {
++                return@withContext mapOf(
++                    "synced_lyrics" to 0,
++                    "removed_empty_dirs" to 0,
++                    "cancelled" to false,
++                )
++            }
++            val treeUri = Uri.parse(treeUriStr)
++            val root = DocumentFile.fromTreeUri(this@handleSafSyncLyricsAndCleanEmpty, treeUri)
++                ?: return@withContext mapOf(
++                    "synced_lyrics" to 0,
++                    "removed_empty_dirs" to 0,
++                    "cancelled" to false,
++                )
++
++            val audioByStem = mutableMapOf<String, MutableList<SafLrcAudioTarget>>()
++            val dirAudioStems = mutableMapOf<String, MutableSet<String>>()
++            val lrcItems = mutableListOf<SafLrcEntry>()
++            val subdirs = mutableListOf<SafVisitedDir>()
++            val pending = ArrayDeque<SafVisitedDir>()
++            val visited = mutableSetOf<String>()
++            pending.add(SafVisitedDir(root, 0, root.name ?: "Biblioteca"))
++            var scannedDirs = 0
++
++            // Phase 1 (1% -> 50%): walk tree once, index audio/.lrc and collect subdirs by depth.
++            while (pending.isNotEmpty()) {
++                if (SafMaintenanceState.cancelled) {
++                    return@withContext mapOf(
++                        "synced_lyrics" to 0,
++                        "removed_empty_dirs" to 0,
++                        "cancelled" to true,
++                    )
++                }
++                val current = pending.removeFirst()
++                val dirKey = current.doc.uri.toString()
++                if (!visited.add(dirKey) || visited.size > 10000) continue
++                scannedDirs++
++                val remaining = pending.size
++                val scanPct = 1 + ((scannedDirs * 49) / (scannedDirs + remaining).coerceAtLeast(1))
++                SafMaintenanceState.update(
++                    scanPct.coerceAtMost(50),
++                    "Analizando: ${current.name}",
++                )
++                if (current.depth > 0) {
++                    subdirs.add(current)
++                }
++                val children = try {
++                    listSafChildrenOrThrow(current.doc, includeLastModified = false)
++                } catch (_: Exception) {
++                    continue
++                }
++                for (child in children) {
++                    if (child.isDirectory) {
++                        val childName = child.name?.takeIf { it.isNotBlank() } ?: "Carpeta"
++                        pending.add(SafVisitedDir(child.doc, current.depth + 1, childName))
++                        continue
++                    }
++                    val name = child.name?.takeIf { it.isNotBlank() } ?: continue
++                    val ext = safFileExtLower(name)
++                    if (ext == "lrc") {
++                        lrcItems.add(SafLrcEntry(current.doc, child.doc, safFileStem(name).lowercase()))
++                    } else if (ext in LRC_AUDIO_EXTENSIONS) {
++                        val stem = safFileStem(name).lowercase()
++                        dirAudioStems.getOrPut(dirKey) { mutableSetOf() }.add(stem)
++                        audioByStem.getOrPut(stem) { mutableListOf() }
++                            .add(SafLrcAudioTarget(current.doc, name))
++                    }
++                }
++            }
++
++            // Phase 2 (50% -> 75%): reunite orphaned .lrc files beside their matching audio.
++            val orphanPairs = mutableListOf<Pair<SafLrcEntry, SafLrcAudioTarget>>()
++            for (lrc in lrcItems) {
++                val localStems = dirAudioStems[lrc.dir.uri.toString()]
++                if (localStems != null && lrc.stemLower in localStems) continue
++                val matches = audioByStem[lrc.stemLower] ?: continue
++                if (matches.size != 1) continue
++                orphanPairs.add(lrc to matches.first())
++            }
++
++            var synced = 0
++            if (orphanPairs.isEmpty()) {
++                SafMaintenanceState.update(75, "Verificando carpetas vacías...")
++            } else {
++                for ((index, pair) in orphanPairs.withIndex()) {
++                    if (SafMaintenanceState.cancelled) {
++                        return@withContext mapOf(
++                            "synced_lyrics" to synced,
++                            "removed_empty_dirs" to 0,
++                            "cancelled" to true,
++                        )
++                    }
++                    val (lrc, target) = pair
++                    val targetLrcName = safLrcNameForAudio(target.fileName)
++                    val pct = 50 + (((index + 1) * 25) / orphanPairs.size)
++                    SafMaintenanceState.update(pct, "Reuniendo .lrc: $targetLrcName")
++                    val outcome = moveSafLrcToDir(
++                        sourceDir = lrc.dir,
++                        sourceLrc = lrc.doc,
++                        targetDir = target.dir,
++                        targetLrcName = targetLrcName,
++                    )
++                    if (outcome == "moved" || outcome == "deduplicated") {
++                        synced++
++                    }
++                }
++            }
++
++            // Phase 3 (75% -> 100%): prune strictly 100% empty folders deepest-first.
++            var removed = 0
++            val deepestFirst = subdirs.sortedByDescending { it.depth }
++            if (deepestFirst.isEmpty()) {
++                SafMaintenanceState.update(100, "Finalizando...")
++            } else {
++                for ((index, entry) in deepestFirst.withIndex()) {
++                    if (SafMaintenanceState.cancelled) {
++                        return@withContext mapOf(
++                            "synced_lyrics" to synced,
++                            "removed_empty_dirs" to removed,
++                            "cancelled" to true,
++                        )
++                    }
++                    val pct = 75 + (((index + 1) * 25) / deepestFirst.size)
++                    SafMaintenanceState.update(pct, "Revisando carpeta: ${entry.name}")
++                    val children = try {
++                        listSafChildrenOrThrow(entry.doc, includeLastModified = false)
++                    } catch (_: Exception) {
++                        continue
++                    }
++                    if (children.isNotEmpty()) continue
++                    // Double-check right before deleting so only 100% empty folders are removed.
++                    val recheck = try {
++                        listSafChildrenOrThrow(entry.doc, includeLastModified = false)
++                    } catch (_: Exception) {
++                        continue
++                    }
++                    if (recheck.isNotEmpty()) continue
++                    if (deleteSafDocumentSafe(entry.doc)) {
++                        removed++
++                    }
++                }
++            }
++
++            SafMaintenanceState.update(100, "Completado")
++            mapOf(
++                "synced_lyrics" to synced,
++                "removed_empty_dirs" to removed,
++                "cancelled" to false,
++            )
++        } finally {
++            SafMaintenanceState.finish()
++        }
++    }
++    result.success(summary)
++}
++
  internal suspend fun MainActivity.handleSafStat(call: MethodCall, result: MethodChannel.Result) {
      val uriStr = call.argument<String>("uri") ?: ""
      val response = withContext(Dispatchers.IO) {
@@ -359,7 +580,7 @@ diff --git a/lib/providers/download_queue_provider.dart b/lib/providers/download
 diff --git a/lib/providers/download_queue_provider_reorganize.dart b/lib/providers/download_queue_provider_reorganize.dart
 --- a/lib/providers/download_queue_provider_reorganize.dart
 +++ b/lib/providers/download_queue_provider_reorganize.dart
-@@ -306,6 +306,40 @@
+@@ -306,6 +306,41 @@
        }
        if (_queueProcessingGate.leave() && ref.mounted) {
          Future.microtask(_processQueue);
@@ -368,9 +589,14 @@ diff --git a/lib/providers/download_queue_provider_reorganize.dart b/lib/provide
 +  }
 +
 +  /// Reunites orphaned `.lrc` files with their matching songs in the same
-+  /// folder and then removes strictly 100% empty folders left behind.
-+  Future<({int syncedLyrics, int removedEmptyDirs})>
-+  syncLyricsAndCleanEmptyFolders(LibraryReorganizationPlan plan) async {
++  /// folder and then removes strictly 100% empty folders left behind,
++  /// reporting live 1..100% progress and honoring cancellation.
++  Future<({int syncedLyrics, int removedEmptyDirs, bool cancelled})>
++  syncLyricsAndCleanEmptyFolders(
++    LibraryReorganizationPlan plan, {
++    void Function(int percent, String detail)? onProgress,
++    bool Function()? isCancelled,
++  }) async {
 +    String? scope;
 +    if (!plan.safMode) {
 +      try {
@@ -380,16 +606,12 @@ diff --git a/lib/providers/download_queue_provider_reorganize.dart b/lib/provide
 +      }
 +    }
 +    try {
-+      final reorganizer = LibraryReorganizer();
-+      final syncedLyrics = await reorganizer.syncOrphanLyrics(
++      return await LibraryReorganizer().syncLyricsAndCleanEmpty(
 +        plan.root,
 +        safMode: plan.safMode,
++        onProgress: onProgress,
++        isCancelled: isCancelled,
 +      );
-+      final removedEmptyDirs = await reorganizer.removeEmptyDirectories(
-+        plan.root,
-+        safMode: plan.safMode,
-+      );
-+      return (syncedLyrics: syncedLyrics, removedEmptyDirs: removedEmptyDirs);
 +    } finally {
 +      if (scope != null && scope.isNotEmpty) {
 +        try {
@@ -454,7 +676,7 @@ diff --git a/lib/screens/settings/files_settings_page_reorganize.dart b/lib/scre
 +        .step<bool>((_) => _NothingToReorganizePage(plan: ready))
 +        .ask();
 +    if (cleanEmpty == true && context.mounted) {
-+      await _cleanEmptyFoldersWithFeedback(context, ref, ready);
++      await _cleanEmptyFoldersWithFeedback(context, ref, ready, flow: flow);
 +    }
      return;
    }
@@ -487,7 +709,7 @@ diff --git a/lib/screens/settings/files_settings_page_reorganize.dart b/lib/scre
    } catch (error) {
      if (context.mounted) _sayReorganizeFailed(context, error);
    }
-@@ -204,12 +223,131 @@
+@@ -204,12 +223,170 @@
    int total,
  ) {
    final failed = result.failed + result.missing;
@@ -517,28 +739,67 @@ diff --git a/lib/screens/settings/files_settings_page_reorganize.dart b/lib/scre
 +Future<void> _cleanEmptyFoldersWithFeedback(
 +  BuildContext context,
 +  WidgetRef ref,
-+  LibraryReorganizationPlan plan,
-+) async {
++  LibraryReorganizationPlan plan, {
++  SheetFlow? flow,
++}) async {
++  // Read up front so minimizing to background works even if this page closes.
 +  final queue = ref.read(downloadQueueProvider.notifier);
++  final navigator = Navigator.of(context, rootNavigator: true);
 +  try {
-+    final cleaned = await queue.syncLyricsAndCleanEmptyFolders(plan);
-+    if (!context.mounted) return;
-+    final parts = <String>[
-+      if (cleaned.syncedLyrics > 0)
-+        cleaned.syncedLyrics == 1
-+            ? 'Se reunió 1 archivo .lrc con su canción'
-+            : 'Se reunieron ${cleaned.syncedLyrics} archivos .lrc con su canción',
-+      if (cleaned.removedEmptyDirs > 0)
-+        cleaned.removedEmptyDirs == 1
-+            ? 'Se eliminó 1 carpeta vacía'
-+            : 'Se eliminaron ${cleaned.removedEmptyDirs} carpetas vacías',
-+    ];
-+    final text = parts.isEmpty
-+        ? 'Todos los .lrc ya están junto a su canción y no hay carpetas vacías'
-+        : parts.join(' · ');
-+    showAppSnackBar(context, content: Text(text));
++    var told = false;
++    final message = await BatchProgressDialog.run(
++      context: context,
++      title: 'Reuniendo .lrc y limpiando carpetas',
++      total: 100,
++      icon: Icons.drive_file_move_outlined,
++      canMinimize: true,
++      single: true,
++      flow: flow,
++      onTold: () => told = true,
++      onCancel: () {
++        if (plan.safMode) {
++          unawaited(PlatformBridge.safCancelMaintenance());
++        }
++      },
++      action: (work) async {
++        work.update(current: 1, detail: '0% · Analizando carpetas...');
++        final cleaned = await queue.syncLyricsAndCleanEmptyFolders(
++          plan,
++          isCancelled: () => work.cancelled,
++          onProgress: (percent, detail) {
++            final clamped = percent.clamp(1, 100);
++            final label = detail.isEmpty
++                ? '$clamped%'
++                : '$clamped% · $detail';
++            work.update(current: clamped, detail: label);
++          },
++        );
++        final parts = <String>[
++          if (cleaned.syncedLyrics > 0)
++            cleaned.syncedLyrics == 1
++                ? 'Se reunió 1 archivo .lrc con su canción'
++                : 'Se reunieron ${cleaned.syncedLyrics} archivos .lrc con su canción',
++          if (cleaned.removedEmptyDirs > 0)
++            cleaned.removedEmptyDirs == 1
++                ? 'Se eliminó 1 carpeta vacía'
++                : 'Se eliminaron ${cleaned.removedEmptyDirs} carpetas vacías',
++        ];
++        final summary = cleaned.cancelled
++            ? (parts.isEmpty
++                ? 'Proceso detenido'
++                : 'Detenido · ${parts.join(' · ')}')
++            : (parts.isEmpty
++                ? 'Todos los .lrc ya están junto a su canción y no hay carpetas vacías'
++                : parts.join(' · '));
++        work.incomplete = cleaned.cancelled;
++        return work.summary = summary;
++      },
++    );
++    if (!told && navigator.mounted) {
++      showAppSnackBar(navigator.context, content: Text(message));
++    }
 +  } catch (error) {
-+    if (context.mounted) _sayReorganizeFailed(context, error);
++    if (navigator.mounted) _sayReorganizeFailed(navigator.context, error);
 +  }
 +}
 +
@@ -623,7 +884,7 @@ diff --git a/lib/screens/settings/files_settings_page_reorganize.dart b/lib/scre
  }
  
  String _nothingToReorganize(
-@@ -248,11 +386,19 @@
+@@ -248,11 +425,19 @@
                ),
              ),
              SizedBox(height: tokens.gapLg),
@@ -647,7 +908,12 @@ diff --git a/lib/screens/settings/files_settings_page_reorganize.dart b/lib/scre
 diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorganizer.dart
 --- a/lib/services/library_reorganizer.dart
 +++ b/lib/services/library_reorganizer.dart
-@@ -96,18 +96,40 @@
+@@ -1,3 +1,4 @@
++import 'dart:async';
+ import 'dart:io';
+ 
+ import 'package:path/path.dart' as p;
+@@ -96,18 +97,40 @@
    bool get isEmpty => moves.isEmpty;
  }
  
@@ -688,7 +954,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
  }
  
  String joinRelativeLibraryPath(String dir, String name) =>
-@@ -192,6 +214,10 @@
+@@ -192,6 +215,13 @@
      required this.createUnique,
      required this.delete,
      required this.resolve,
@@ -696,10 +962,13 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 +    this.removeEmptyDirs = PlatformBridge.safRemoveEmptyDirs,
 +    this.moveLyricsBesideAudio = PlatformBridge.safMoveLyricsBesideAudio,
 +    this.syncOrphanLrc = PlatformBridge.safSyncOrphanLrc,
++    this.syncLyricsAndCleanEmpty = PlatformBridge.safSyncLyricsAndCleanEmpty,
++    this.maintenanceProgress = PlatformBridge.safMaintenanceProgress,
++    this.cancelMaintenance = PlatformBridge.safCancelMaintenance,
    });
  
    static const platform = LibraryReorganizerSafOps(
-@@ -199,6 +225,10 @@
+@@ -199,6 +229,13 @@
      createUnique: _createUniqueSafFile,
      delete: PlatformBridge.safDelete,
      resolve: _resolveSafFile,
@@ -707,10 +976,13 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 +    removeEmptyDirs: PlatformBridge.safRemoveEmptyDirs,
 +    moveLyricsBesideAudio: PlatformBridge.safMoveLyricsBesideAudio,
 +    syncOrphanLrc: PlatformBridge.safSyncOrphanLrc,
++    syncLyricsAndCleanEmpty: PlatformBridge.safSyncLyricsAndCleanEmpty,
++    maintenanceProgress: PlatformBridge.safMaintenanceProgress,
++    cancelMaintenance: PlatformBridge.safCancelMaintenance,
    );
  
    final Future<String?> Function(String uri) copyToTemp;
-@@ -219,6 +249,19 @@
+@@ -219,6 +256,25 @@
      required String fileName,
    })
    resolve;
@@ -727,10 +999,16 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 +  })
 +  moveLyricsBesideAudio;
 +  final Future<int> Function(String treeUri) syncOrphanLrc;
++  final Future<({int syncedLyrics, int removedEmptyDirs, bool cancelled})>
++  Function(String treeUri)
++  syncLyricsAndCleanEmpty;
++  final Future<({bool running, int percent, String detail})> Function()
++  maintenanceProgress;
++  final Future<void> Function() cancelMaintenance;
  
    static Future<({String uri, String fileName})?> _createUniqueSafFile({
      required String treeUri,
-@@ -257,6 +300,8 @@
+@@ -257,6 +313,8 @@
  
  enum _Outcome { moved, failed, missing }
  
@@ -739,7 +1017,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
  enum _Recorded { none, partial, complete }
  
  String _audioMimeType(String fileName) =>
-@@ -336,6 +381,7 @@
+@@ -336,6 +394,7 @@
      var missing = 0;
      var cancelled = false;
      final vacatedDirs = <String>{};
@@ -747,7 +1025,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
  
      for (var i = 0; i < plan.moves.length; i++) {
        if (isCancelled?.call() == true) {
-@@ -345,19 +391,55 @@
+@@ -345,19 +404,55 @@
        final move = plan.moves[i];
        onProgress?.call(i + 1, move);
        try {
@@ -805,22 +1083,23 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
          _log.e(
            'Failed to move ${move.sourceDisplayPath} → '
            '${move.targetDisplayPath}: $error',
-@@ -367,18 +449,27 @@
+@@ -367,18 +462,28 @@
        }
      }
  
 -    if (!plan.safMode) {
 -      await _removeEmptyDirectories(plan.root, vacatedDirs);
 -    }
-+    final syncedLyrics = await syncOrphanLyrics(
-+      plan.root,
-+      safMode: plan.safMode,
-+    );
-+    final removedEmptyDirs = await removeEmptyDirectories(
-+      plan.root,
-+      safMode: plan.safMode,
-+      hintDirs: vacatedDirs,
-+    );
++    final cleanup = cancelled
++        ? (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: true)
++        : await syncLyricsAndCleanEmpty(
++            plan.root,
++            safMode: plan.safMode,
++            hintDirs: vacatedDirs,
++            isCancelled: isCancelled,
++          );
++    final syncedLyrics = cleanup.syncedLyrics;
++    final removedEmptyDirs = cleanup.removedEmptyDirs;
      _log.i(
        'Reorganized library: moved=$moved failed=$failed missing=$missing '
 -      'cancelled=$cancelled',
@@ -837,7 +1116,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
      );
    }
  
-@@ -426,13 +517,18 @@
+@@ -426,13 +531,18 @@
  
    // Local storage
  
@@ -858,7 +1137,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
      final originalStat = await source.stat();
  
      final targetDir = p.joinAll([
-@@ -462,28 +558,66 @@
+@@ -462,28 +572,66 @@
        if (recorded == _Recorded.none) {
          await target.delete();
          vacatedDirs.add(p.dirname(plainWindowsPath(newPath)));
@@ -940,7 +1219,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
    }
  
    Future<File> _copyUnique(File source, String path) async {
-@@ -525,13 +659,151 @@
+@@ -525,13 +673,365 @@
      }
    }
  
@@ -958,6 +1237,220 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 +    '.aac',
 +    '.m4a',
 +  };
++
++  /// Reunites orphaned `.lrc` files beside their matching songs and deletes
++  /// strictly 100% empty folders, reporting live 1..100% progress and honoring
++  /// cancellation on both Android SAF and local storage.
++  Future<({int syncedLyrics, int removedEmptyDirs, bool cancelled})>
++  syncLyricsAndCleanEmpty(
++    String root, {
++    required bool safMode,
++    Set<String> hintDirs = const {},
++    void Function(int percent, String detail)? onProgress,
++    bool Function()? isCancelled,
++  }) async {
++    if (root.trim().isEmpty) {
++      return (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: false);
++    }
++    if (safMode) {
++      onProgress?.call(1, 'Analizando carpetas...');
++      var lastPercent = 1;
++      var lastDetail = 'Analizando carpetas...';
++      var cancelSent = false;
++      var polling = false;
++      final timer = Timer.periodic(const Duration(milliseconds: 220), (_) async {
++        if (polling) return;
++        polling = true;
++        try {
++          if (isCancelled?.call() == true) {
++            if (!cancelSent) {
++              cancelSent = true;
++              await saf.cancelMaintenance();
++            }
++            return;
++          }
++          final snap = await saf.maintenanceProgress();
++          if (snap.percent > 0) {
++            final pct = snap.percent.clamp(1, 100);
++            if (pct != lastPercent || snap.detail != lastDetail) {
++              lastPercent = pct;
++              lastDetail = snap.detail;
++              onProgress?.call(pct, snap.detail);
++            }
++          }
++        } finally {
++          polling = false;
++        }
++      });
++      try {
++        final res = await saf.syncLyricsAndCleanEmpty(root);
++        if (!res.cancelled) {
++          onProgress?.call(100, 'Completado');
++        }
++        return res;
++      } catch (e) {
++        _log.w('Could not run SAF lyrics/folder maintenance: $e');
++        return (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: false);
++      } finally {
++        timer.cancel();
++      }
++    }
++    return _syncAndCleanLocalWithProgress(
++      root,
++      hintDirs: hintDirs,
++      onProgress: onProgress,
++      isCancelled: isCancelled,
++    );
++  }
++
++  Future<({int syncedLyrics, int removedEmptyDirs, bool cancelled})>
++  _syncAndCleanLocalWithProgress(
++    String root, {
++    Set<String> hintDirs = const {},
++    void Function(int percent, String detail)? onProgress,
++    bool Function()? isCancelled,
++  }) async {
++    final normalizedRoot = p.normalize(plainWindowsPath(root));
++    final rootDir = Directory(normalizedRoot);
++    if (!await rootDir.exists()) {
++      return (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: false);
++    }
++
++    onProgress?.call(1, 'Analizando carpetas...');
++    final audioByStem = <String, List<({String dir, String fileName})>>{};
++    final dirAudioStems = <String, Set<String>>{};
++    final lrcFiles = <({File file, String dir, String stemLower})>[];
++    final dirCandidates = <String>{
++      for (final dir in hintDirs) p.normalize(plainWindowsPath(dir)),
++    };
++
++    // Phase 1 (1% -> 50%): scan files & directories.
++    var scannedEntries = 0;
++    try {
++      await for (final entity in rootDir.list(
++        recursive: true,
++        followLinks: false,
++      )) {
++        if (isCancelled?.call() == true) {
++          return (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: true);
++        }
++        scannedEntries++;
++        if (entity is Directory) {
++          final norm = p.normalize(plainWindowsPath(entity.path));
++          dirCandidates.add(norm);
++          if (scannedEntries % 10 == 0) {
++            final pct = (1 + (scannedEntries ~/ 15)).clamp(2, 48);
++            onProgress?.call(pct, 'Analizando: ${p.basename(norm)}');
++          }
++          continue;
++        }
++        if (entity is! File) continue;
++        final filePath = p.normalize(plainWindowsPath(entity.path));
++        final dir = p.dirname(filePath);
++        final fileName = p.basename(filePath);
++        final ext = p.extension(fileName).toLowerCase();
++        final stemLower = p.basenameWithoutExtension(fileName).toLowerCase();
++        if (stemLower.isEmpty) continue;
++        if (ext == '.lrc') {
++          lrcFiles.add((file: entity, dir: dir, stemLower: stemLower));
++        } else if (_audioExtensions.contains(ext)) {
++          (dirAudioStems[dir.toLowerCase()] ??= <String>{}).add(stemLower);
++          (audioByStem[stemLower] ??= []).add((dir: dir, fileName: fileName));
++        }
++      }
++    } catch (e) {
++      _log.d('Could not scan local folder: $e');
++    }
++
++    // Phase 2 (50% -> 75%): reunite orphaned .lrc files.
++    final orphanPairs =
++        <({File file, String targetDir, String targetFileName})>[];
++    for (final entry in lrcFiles) {
++      final localStems = dirAudioStems[entry.dir.toLowerCase()];
++      if (localStems != null && localStems.contains(entry.stemLower)) continue;
++      final matches = audioByStem[entry.stemLower];
++      if (matches == null || matches.length != 1) continue;
++      final target = matches.first;
++      orphanPairs.add((
++        file: entry.file,
++        targetDir: target.dir,
++        targetFileName: target.fileName,
++      ));
++    }
++
++    var synced = 0;
++    if (orphanPairs.isEmpty) {
++      onProgress?.call(75, 'Revisando carpetas vacías...');
++    } else {
++      for (var i = 0; i < orphanPairs.length; i++) {
++        if (isCancelled?.call() == true) {
++          return (syncedLyrics: synced, removedEmptyDirs: 0, cancelled: true);
++        }
++        final item = orphanPairs[i];
++        final lrcName = lyricsSidecarName(item.targetFileName);
++        final pct = 50 + (((i + 1) * 25) ~/ orphanPairs.length);
++        onProgress?.call(pct, 'Reuniendo .lrc: $lrcName');
++        final targetPath = p.join(item.targetDir, lrcName);
++        if (p.normalize(plainWindowsPath(item.file.path)).toLowerCase() ==
++            p.normalize(plainWindowsPath(targetPath)).toLowerCase()) {
++          continue;
++        }
++        final targetFile = File(targetPath);
++        try {
++          final targetExists = await targetFile.exists();
++          if (targetExists && await targetFile.length() > 0) {
++            await item.file.delete();
++            synced++;
++          } else {
++            if (targetExists) await targetFile.delete();
++            await _copyExclusive(item.file, targetFile);
++            await item.file.delete();
++            synced++;
++          }
++        } catch (e) {
++          _log.w('Could not reunite local .lrc ${item.file.path}: $e');
++        }
++      }
++    }
++
++    // Phase 3 (75% -> 100%): prune strictly 100% empty folders deepest-first.
++    var removed = 0;
++    final ordered = dirCandidates
++        .where((dir) => p.isWithin(normalizedRoot, dir))
++        .toList()
++      ..sort((a, b) => b.length.compareTo(a.length));
++    if (ordered.isEmpty) {
++      onProgress?.call(100, 'Completado');
++    } else {
++      for (var i = 0; i < ordered.length; i++) {
++        if (isCancelled?.call() == true) {
++          return (
++            syncedLyrics: synced,
++            removedEmptyDirs: removed,
++            cancelled: true,
++          );
++        }
++        final current = ordered[i];
++        final pct = 75 + (((i + 1) * 25) ~/ ordered.length);
++        onProgress?.call(pct, 'Revisando carpeta: ${p.basename(current)}');
++        final dir = Directory(current);
++        try {
++          if (!await dir.exists()) continue;
++          if (!await dir.list(followLinks: false).isEmpty) continue;
++          await dir.delete();
++          removed++;
++        } catch (e) {
++          _log.d('Leaving folder $current in place: $e');
++        }
++      }
++    }
++    onProgress?.call(100, 'Completado');
++    return (
++      syncedLyrics: synced,
++      removedEmptyDirs: removed,
++      cancelled: false,
++    );
++  }
 +
 +  /// Moves any orphaned `.lrc` file inside [root] into the exact folder of its
 +  /// matching audio file (both SAF and local storage).
@@ -1098,7 +1591,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
      for (final start in ordered) {
        var current = start;
        while (p.isWithin(normalizedRoot, current)) {
-@@ -543,6 +815,7 @@
+@@ -543,6 +1043,7 @@
            }
            if (!await dir.list(followLinks: false).isEmpty) break;
            await dir.delete();
@@ -1106,7 +1599,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
          } catch (e) {
            _log.d('Leaving folder $current in place: $e');
            break;
-@@ -550,16 +823,32 @@
+@@ -550,16 +1051,32 @@
          current = p.dirname(current);
        }
      }
@@ -1141,7 +1634,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
      final ({String uri, String fileName})? created;
      try {
        created = await saf.createUnique(
-@@ -570,10 +859,22 @@
+@@ -570,10 +1087,22 @@
          srcPath: tempPath,
        );
      } finally {
@@ -1168,7 +1661,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
      }
      final recorded = await _recordNewPath(
        move,
-@@ -582,14 +883,41 @@
+@@ -582,14 +1111,41 @@
        safRelativeDir: move.targetRelativeDir,
      );
      if (recorded != _Recorded.complete) {
@@ -1218,7 +1711,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
    }
  
    Future<bool> _moveSafLyrics(
-@@ -605,19 +933,31 @@
+@@ -605,19 +1161,31 @@
          fileName: lyricsSidecarName(move.sourceFileName),
        );
        if (oldUri == null) return true;
@@ -1255,7 +1748,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 diff --git a/lib/services/platform_bridge.dart b/lib/services/platform_bridge.dart
 --- a/lib/services/platform_bridge.dart
 +++ b/lib/services/platform_bridge.dart
-@@ -1376,6 +1376,61 @@
+@@ -1376,6 +1376,112 @@
    static Future<bool> safDelete(String uri) =>
        _invokeAs('safDelete', {'uri': uri});
  
@@ -1312,6 +1805,57 @@ diff --git a/lib/services/platform_bridge.dart b/lib/services/platform_bridge.da
 +    } catch (_) {
 +      return 0;
 +    }
++  }
++
++  /// Reunites orphaned `.lrc` files and deletes strictly 100% empty folders in
++  /// a single pass while reporting live 1..100% progress via
++  /// [safMaintenanceProgress].
++  static Future<({int syncedLyrics, int removedEmptyDirs, bool cancelled})>
++  safSyncLyricsAndCleanEmpty(String treeUri) async {
++    if (treeUri.trim().isEmpty) {
++      return (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: false);
++    }
++    try {
++      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
++        'safSyncLyricsAndCleanEmpty',
++        {'tree_uri': treeUri},
++      );
++      final synced = (raw?['synced_lyrics'] as num?)?.toInt() ?? 0;
++      final removed = (raw?['removed_empty_dirs'] as num?)?.toInt() ?? 0;
++      final cancelled = raw?['cancelled'] == true;
++      return (
++        syncedLyrics: synced,
++        removedEmptyDirs: removed,
++        cancelled: cancelled,
++      );
++    } catch (_) {
++      return (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: false);
++    }
++  }
++
++  /// Reads the latest progress snapshot (1..100% and current detail) of
++  /// [safSyncLyricsAndCleanEmpty].
++  static Future<({bool running, int percent, String detail})>
++  safMaintenanceProgress() async {
++    try {
++      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
++        'safMaintenanceProgress',
++      );
++      return (
++        running: raw?['running'] == true,
++        percent: (raw?['percent'] as num?)?.toInt() ?? 0,
++        detail: (raw?['detail'] as String?) ?? '',
++      );
++    } catch (_) {
++      return (running: false, percent: 0, detail: '');
++    }
++  }
++
++  /// Requests cancellation of an active [safSyncLyricsAndCleanEmpty] pass.
++  static Future<void> safCancelMaintenance() async {
++    try {
++      await _channel.invokeMethod<bool>('safCancelMaintenance');
++    } catch (_) {}
 +  }
 +
    static Future<Map<String, dynamic>> safStat(String uri) {
