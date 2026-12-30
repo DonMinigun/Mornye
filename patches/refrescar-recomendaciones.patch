@@ -307,15 +307,32 @@ diff --git a/lib/screens/home_tab.dart b/lib/screens/home_tab.dart
                    child: CustomScrollView(
                      controller: _homeScrollController,
                      physics: hasFirstHome && _firstHolds
-@@ -1383,7 +1388,10 @@
-                               : const _HomeStatusLine(),
-                         ),
-                       AppRefreshIndicator.sliver(
--                        enabled: showExplore || showFeedError,
+@@ -1369,22 +1374,25 @@
+                         _HomeCoversHeader(greeting: greeting)
+                       else
+                         _buildHeaderSliver(greeting: greeting),
++                      AppRefreshIndicator.sliver(
 +                        enabled:
 +                            showExplore ||
 +                            showFeedError ||
 +                            (_showsHome && !(hasFirstHome && _firstHolds)),
-                       ),
++                      ),
+                       if (firstDesk && greeting != null)
+                         SliverToBoxAdapter(
+                           child: _HomeReadingLine(greeting: greeting),
+                         ),
+                       if (_showsHome)
+                         SteadySliverBox(
+                           child: firstDesk
+                               ? const HomeFirstEntrance(
+                                   delay: .3,
+                                   child: _HomeStatusLine(),
+                                 )
+                               : const _HomeStatusLine(),
+                         ),
+-                      AppRefreshIndicator.sliver(
+-                        enabled: showExplore || showFeedError,
+-                      ),
                        if (_showsHome && !crashNotice)
                          const SliverToBoxAdapter(child: AppCrashBanner()),
+                       if (_showsSearch && !searchToolbar)
