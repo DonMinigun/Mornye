@@ -1,0 +1,1158 @@
+diff --git a/lib/screens/playlist_screen.dart b/lib/screens/playlist_screen.dart
+--- a/lib/screens/playlist_screen.dart
++++ b/lib/screens/playlist_screen.dart
+@@ -21,6 +21,7 @@
+ import 'package:mornye/utils/cover_art_utils.dart';
+ import 'package:mornye/utils/adaptive_layout.dart';
+ import 'package:mornye/utils/provider_resource_ids.dart';
++import 'package:mornye/widgets/download_substitute_sheet.dart';
+ import 'package:mornye/widgets/playlist_picker_sheet.dart';
+ import 'package:mornye/widgets/animation_utils.dart';
+ import 'package:mornye/widgets/loaded_sliver_fade_in.dart';
+@@ -293,6 +294,7 @@
+ 
+   @override
+   Widget build(BuildContext context) {
++    DownloadSubstituteFlow.listen(context, ref);
+     if (context.isMornye) {
+       return MornyeArtistSurface(
+         imageSource: _coverUrl,
+diff --git a/lib/screens/queue_tab.dart b/lib/screens/queue_tab.dart
+--- a/lib/screens/queue_tab.dart
++++ b/lib/screens/queue_tab.dart
+@@ -35,6 +35,7 @@
+ import 'package:mornye/widgets/app_loading_indicator.dart';
+ import 'package:mornye/widgets/app_progress_indicator.dart';
+ import 'package:mornye/widgets/batch_progress_dialog.dart';
++import 'package:mornye/widgets/download_substitute_sheet.dart';
+ import 'package:mornye/widgets/app_slider.dart';
+ import 'package:mornye/widgets/app_sliver_header.dart';
+ import 'package:mornye/widgets/expressive_button.dart';
+@@ -219,12 +220,25 @@
+ part 'queue_tab_filter_sheet.dart';
+ part 'queue_tab_covers.dart';
+ 
+-typedef _QueueSummary = ({int failed, bool active, bool paused, bool retry});
++typedef _QueueSummary = ({
++  int failed,
++  int notFound,
++  bool active,
++  bool paused,
++  bool retry,
++});
+ 
+ _QueueSummary _watchQueueSummary(WidgetRef ref) => ref.watch(
+   downloadQueueProvider.select(
+     (state) => (
+       failed: state.failedCount,
++      notFound: state.items
++          .where(
++            (item) =>
++                item.status == DownloadStatus.failed &&
++                item.errorType == DownloadErrorType.notFound,
++          )
++          .length,
+       active: state.queuedCount > 0,
+       paused: state.isPaused,
+       retry: state.failedCount > 0 && !state.isProcessing,
+@@ -1240,6 +1254,7 @@
+ 
+   @override
+   Widget build(BuildContext context) {
++    DownloadSubstituteFlow.listen(context, ref);
+     if (context.isMornye && widget.librarySection == null) {
+       // Like search results, Mornye's root replaces the Material pager.
+       if (_isPageControllerInitialized) _pagerReplacedBySearch = true;
+@@ -2175,6 +2190,15 @@
+             visualDensity: VisualDensity.compact,
+           );
+     return [
++      if (queue.notFound > 0 && !queue.active)
++        action(
++          'substitutes',
++          'Elegir sustitutos (${queue.notFound})',
++          () => DownloadSubstituteFlow.openForAllNotFound(context, ref),
++          CupertinoIcons.search,
++          const Icon(Icons.find_replace_rounded, size: 20),
++          colors.tertiary,
++        ),
+       if (queue.retry)
+         action(
+           'retry-all',
+diff --git a/lib/screens/queue_tab_download_dialogs.dart b/lib/screens/queue_tab_download_dialogs.dart
+--- a/lib/screens/queue_tab_download_dialogs.dart
++++ b/lib/screens/queue_tab_download_dialogs.dart
+@@ -91,6 +91,12 @@
+             onPressed: () => Navigator.of(ctx).pop(),
+             child: Text(context.l10n.dialogCancel),
+           ),
++          if (item.status == DownloadStatus.failed &&
++              item.errorType == DownloadErrorType.notFound)
++            AppDialogAction(
++              onPressed: () => Navigator.of(ctx).pop('substitute'),
++              child: const Text('Buscar sustituto'),
++            ),
+           if (isFolderAccessLost)
+             AppDialogAction(
+               filled: true,
+@@ -107,7 +113,9 @@
+       ),
+     );
+     if (!mounted) return;
+-    if (action == 'retry') {
++    if (action == 'substitute') {
++      await DownloadSubstituteFlow.openForItems(context, ref, [item]);
++    } else if (action == 'retry') {
+       ref.read(downloadQueueProvider.notifier).retryItem(item.id);
+     } else if (action == 'remove') {
+       ref.read(downloadQueueProvider.notifier).removeItem(item.id);
+diff --git a/lib/screens/queue_tab_item_widgets.dart b/lib/screens/queue_tab_item_widgets.dart
+--- a/lib/screens/queue_tab_item_widgets.dart
++++ b/lib/screens/queue_tab_item_widgets.dart
+@@ -460,7 +460,17 @@
+       case DownloadStatus.failed:
+       case DownloadStatus.skipped:
+         final reselect = _requiresFolderReselection(item);
++        final canSubstitute =
++            item.status == DownloadStatus.failed &&
++            item.errorType == DownloadErrorType.notFound;
+         return [
++          if (canSubstitute)
++            DesktopDownloadGlyphButton(
++              icon: CupertinoIcons.search_circle_fill,
++              tooltip: 'Buscar sustituto',
++              onPressed: () =>
++                  DownloadSubstituteFlow.openForItems(context, ref, [item]),
++            ),
+           DesktopDownloadGlyphButton(
+             icon: reselect
+                 ? CupertinoIcons.folder_circle_fill
+@@ -880,9 +890,27 @@
+       case DownloadStatus.failed:
+       case DownloadStatus.skipped:
+         final requiresFolderReselection = _requiresFolderReselection(item);
++        final canSubstitute =
++            item.status == DownloadStatus.failed &&
++            item.errorType == DownloadErrorType.notFound;
+         return Row(
+           mainAxisSize: MainAxisSize.min,
+           children: [
++            if (canSubstitute) ...[
++              AppIconButton(
++                onPressed: () =>
++                    DownloadSubstituteFlow.openForItems(context, ref, [item]),
++                icon: Icon(
++                  Icons.find_replace_rounded,
++                  color: colorScheme.onTertiaryContainer,
++                ),
++                tooltip: 'Buscar sustituto',
++                style: IconButton.styleFrom(
++                  backgroundColor: colorScheme.tertiaryContainer,
++                ),
++              ),
++              const SizedBox(width: 4),
++            ],
+             AppIconButton(
+               onPressed: requiresFolderReselection
+                   ? () => _showDownloadErrorDialog(context, item)
+diff --git a/lib/services/download_substitute_service.dart b/lib/services/download_substitute_service.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/services/download_substitute_service.dart
+@@ -0,0 +1,381 @@
++import 'dart:async';
++
++import 'package:mornye/models/download_item.dart';
++import 'package:mornye/models/track.dart';
++import 'package:mornye/providers/extension_provider.dart';
++import 'package:mornye/services/platform_bridge.dart';
++import 'package:mornye/utils/logger.dart';
++
++final _log = AppLogger('DownloadSubstitute');
++
++/// A candidate replacement track returned by one of the enabled providers.
++class SubstituteCandidate {
++  const SubstituteCandidate({
++    required this.track,
++    required this.providerId,
++    required this.providerName,
++    required this.canDownloadDirectly,
++    required this.score,
++  });
++
++  final Track track;
++  final String providerId;
++  final String providerName;
++  final bool canDownloadDirectly;
++  final int score;
++}
++
++class SubstituteSearchResult {
++  const SubstituteSearchResult({
++    required this.candidates,
++    required this.usedQuery,
++  });
++
++  final List<SubstituteCandidate> candidates;
++  final String usedQuery;
++}
++
++/// Searches enabled extensions and metadata providers to find playable
++/// substitutes for playlist/queue tracks that failed with [DownloadErrorType.notFound].
++class DownloadSubstituteService {
++  DownloadSubstituteService._();
++
++  static const _providerTimeout = Duration(seconds: 12);
++
++  static final _parenNoise = RegExp(
++    r'\s*[\(\[][^\)\]]*(?:feat\.?|ft\.?|with\s+|remaster|deluxe|bonus|radio\s+edit|single\s+version|explicit|clean|album\s+version|mono|stereo|anniversary|expanded|edition|version)[^\)\]]*[\)\]]',
++    caseSensitive: false,
++  );
++  static final _dashNoise = RegExp(
++    r'\s*[-–—]\s*(?:remaster(?:ed)?|single|radio\s+edit|deluxe|bonus|explicit|clean|live|acoustic|instrumental|from\s+).*$',
++    caseSensitive: false,
++  );
++  static final _artistSplit = RegExp(
++    r'\s*(?:,|&|;|\bfeat\.?\b|\bft\.?\b|\bx\b|\bwith\b)\s*',
++    caseSensitive: false,
++  );
++  static final _nonWord = RegExp(r'[^a-z0-9\s]+');
++  static final _multiSpace = RegExp(r'\s+');
++
++  /// Only triggers for items whose download failed because the song was not found.
++  static bool isNotFoundFailure(DownloadItem item) =>
++      item.status == DownloadStatus.failed &&
++      item.errorType == DownloadErrorType.notFound;
++
++  static String _cleanTitle(String raw) {
++    var cleaned = raw.replaceAll(_parenNoise, ' ').replaceAll(_dashNoise, ' ');
++    cleaned = cleaned.replaceAll(_multiSpace, ' ').trim();
++    return cleaned.isEmpty ? raw.trim() : cleaned;
++  }
++
++  static String _primaryArtist(String raw) {
++    final trimmed = raw.trim();
++    if (trimmed.isEmpty) return '';
++    final parts = trimmed.split(_artistSplit);
++    for (final part in parts) {
++      final candidate = part.trim();
++      if (candidate.isNotEmpty) return candidate;
++    }
++    return trimmed;
++  }
++
++  /// Builds progressive fallback queries: exact title+artist, cleaned title+main
++  /// artist, and finally cleaned title alone.
++  static List<String> buildFallbackQueries(Track track) {
++    final queries = <String>[];
++    final seen = <String>{};
++
++    void add(String raw) {
++      final q = raw.replaceAll(_multiSpace, ' ').trim();
++      if (q.isNotEmpty && seen.add(q.toLowerCase())) {
++        queries.add(q);
++      }
++    }
++
++    final title = track.name.trim();
++    final artist = track.artistName.trim();
++    final cleanTitle = _cleanTitle(title);
++    final primaryArtist = _primaryArtist(artist);
++
++    if (title.isNotEmpty && artist.isNotEmpty) {
++      add('$title $artist');
++    }
++    if (cleanTitle.isNotEmpty && primaryArtist.isNotEmpty) {
++      add('$cleanTitle $primaryArtist');
++    }
++    if (cleanTitle.isNotEmpty) {
++      add(cleanTitle);
++    } else if (title.isNotEmpty) {
++      add(title);
++    }
++    return queries;
++  }
++
++  static String resolveDownloadService({
++    required DownloadItem original,
++    required Track substitute,
++    required ExtensionState extensionState,
++  }) {
++    final source = (substitute.source ?? '').trim();
++    if (source.isNotEmpty) {
++      final directExt = extensionState.extensions
++          .where(
++            (e) =>
++                e.enabled &&
++                e.hasDownloadProvider &&
++                e.id.toLowerCase() == source.toLowerCase(),
++          )
++          .firstOrNull;
++      if (directExt != null) return directExt.id;
++    }
++    return original.service;
++  }
++
++  static Future<SubstituteSearchResult> searchForTrack({
++    required Track original,
++    required ExtensionState extensionState,
++    required bool includeExtensions,
++    String? customQuery,
++  }) async {
++    final queries = customQuery != null && customQuery.trim().isNotEmpty
++        ? [customQuery.trim()]
++        : buildFallbackQueries(original);
++    if (queries.isEmpty) {
++      return const SubstituteSearchResult(candidates: [], usedQuery: '');
++    }
++
++    for (final query in queries) {
++      final candidates = await _searchSingleQuery(
++        query: query,
++        original: original,
++        extensionState: extensionState,
++        includeExtensions: includeExtensions,
++      );
++      if (candidates.isNotEmpty) {
++        return SubstituteSearchResult(candidates: candidates, usedQuery: query);
++      }
++    }
++    return SubstituteSearchResult(
++      candidates: const [],
++      usedQuery: queries.first,
++    );
++  }
++
++  static Future<List<SubstituteCandidate>> _searchSingleQuery({
++    required String query,
++    required Track original,
++    required ExtensionState extensionState,
++    required bool includeExtensions,
++  }) async {
++    final enabledExtensions = extensionState.extensions
++        .where((e) => e.enabled)
++        .toList(growable: false);
++    final extById = <String, Extension>{
++      for (final ext in enabledExtensions) ext.id.toLowerCase(): ext,
++    };
++
++    // Prioritize extensions that can download directly, then metadata providers.
++    final searchable =
++        enabledExtensions
++            .where((e) => e.searchBehavior != null || e.hasMetadataProvider)
++            .toList()
++          ..sort((a, b) {
++            final aScore = a.hasDownloadProvider ? 0 : 1;
++            final bScore = b.hasDownloadProvider ? 0 : 1;
++            return aScore.compareTo(bScore);
++          });
++
++    final futures = <Future<List<Track>>>[];
++    for (final ext in searchable) {
++      futures.add(_queryExtension(ext, query));
++    }
++    if (searchable.isEmpty) {
++      futures.add(_queryAggregatedMetadata(query, includeExtensions));
++    }
++
++    final batches = await Future.wait(futures);
++    var rawTracks = <Track>[for (final batch in batches) ...batch];
++
++    // If per-extension calls came up empty, try the aggregated metadata search.
++    if (rawTracks.isEmpty && searchable.isNotEmpty) {
++      rawTracks = await _queryAggregatedMetadata(query, includeExtensions);
++    }
++
++    final dedup = <String, SubstituteCandidate>{};
++    for (final track in rawTracks) {
++      if (track.isCollection || track.name.trim().isEmpty) continue;
++      final sourceId = (track.source ?? '').trim();
++      final ext = extById[sourceId.toLowerCase()];
++      final providerId = ext?.id ?? sourceId;
++      final providerName = (ext?.displayName.trim().isNotEmpty == true)
++          ? ext!.displayName.trim()
++          : (providerId.isNotEmpty ? providerId : 'Proveedor');
++      final canDownloadDirectly = ext?.hasDownloadProvider ?? false;
++
++      final score = _scoreCandidate(
++        original: original,
++        candidate: track,
++        canDownloadDirectly: canDownloadDirectly,
++      );
++      final key = track.id.trim().isNotEmpty
++          ? '${providerId.toLowerCase()}|${track.id.trim()}'
++          : '${providerId.toLowerCase()}|${_norm(track.name)}|${_norm(track.artistName)}|${track.duration}';
++      final entry = SubstituteCandidate(
++        track: track,
++        providerId: providerId,
++        providerName: providerName,
++        canDownloadDirectly: canDownloadDirectly,
++        score: score,
++      );
++      final existing = dedup[key];
++      if (existing == null || entry.score > existing.score) {
++        dedup[key] = entry;
++      }
++    }
++
++    final sorted = dedup.values.toList()
++      ..sort((a, b) => b.score.compareTo(a.score));
++    return sorted.take(30).toList(growable: false);
++  }
++
++  static Future<List<Track>> _queryExtension(
++    Extension ext,
++    String query,
++  ) async {
++    final collected = <Track>[];
++    if (ext.searchBehavior != null) {
++      try {
++        final raw = await PlatformBridge.customSearchWithExtension(
++          ext.id,
++          query,
++          options: const {'filter': 'track'},
++          cancelPrevious: false,
++        ).timeout(_providerTimeout);
++        for (final item in raw) {
++          try {
++            collected.add(Track.fromBackendMap(item, source: ext.id));
++          } catch (_) {}
++        }
++      } catch (e) {
++        _log.d('Substitute custom search failed on ${ext.id}: $e');
++      }
++    }
++    if (collected.isEmpty && ext.hasMetadataProvider) {
++      try {
++        final raw = await PlatformBridge.searchTracksWithMetadataProvider(
++          ext.id,
++          query,
++          limit: 12,
++        ).timeout(_providerTimeout);
++        for (final item in raw) {
++          try {
++            collected.add(Track.fromBackendMap(item, source: ext.id));
++          } catch (_) {}
++        }
++      } catch (e) {
++        _log.d('Substitute metadata search failed on ${ext.id}: $e');
++      }
++    }
++    return collected;
++  }
++
++  static Future<List<Track>> _queryAggregatedMetadata(
++    String query,
++    bool includeExtensions,
++  ) async {
++    try {
++      final raw = await PlatformBridge.searchTracksWithMetadataProviders(
++        query,
++        limit: 15,
++        includeExtensions: includeExtensions,
++      ).timeout(_providerTimeout);
++      final tracks = <Track>[];
++      for (final item in raw) {
++        try {
++          tracks.add(Track.fromBackendMap(item));
++        } catch (_) {}
++      }
++      return tracks;
++    } catch (e) {
++      _log.d('Substitute aggregated search failed: $e');
++      return const [];
++    }
++  }
++
++  static String _norm(String value) => value
++      .toLowerCase()
++      .replaceAll(_nonWord, ' ')
++      .replaceAll(_multiSpace, ' ')
++      .trim();
++
++  static Set<String> _tokens(String value) {
++    final norm = _norm(value);
++    if (norm.isEmpty) return const {};
++    return norm.split(' ').where((t) => t.isNotEmpty).toSet();
++  }
++
++  static int _scoreCandidate({
++    required Track original,
++    required Track candidate,
++    required bool canDownloadDirectly,
++  }) {
++    var score = 0;
++    if (canDownloadDirectly) score += 25;
++
++    final origTitle = _norm(_cleanTitle(original.name));
++    final candTitle = _norm(_cleanTitle(candidate.name));
++    if (origTitle.isNotEmpty && candTitle.isNotEmpty) {
++      if (origTitle == candTitle) {
++        score += 50;
++      } else if (candTitle.contains(origTitle) ||
++          origTitle.contains(candTitle)) {
++        score += 32;
++      } else {
++        final origToks = _tokens(origTitle);
++        final candToks = _tokens(candTitle);
++        final overlap = origToks.intersection(candToks).length;
++        if (origToks.isNotEmpty) {
++          score += ((overlap * 28) / origToks.length).round();
++        }
++      }
++    }
++
++    final origArtist = _norm(_primaryArtist(original.artistName));
++    final candArtist = _norm(candidate.artistName);
++    if (origArtist.isNotEmpty && candArtist.isNotEmpty) {
++      if (candArtist == origArtist || candArtist.contains(origArtist)) {
++        score += 35;
++      } else {
++        final origToks = _tokens(original.artistName);
++        final candToks = _tokens(candidate.artistName);
++        final overlap = origToks.intersection(candToks).length;
++        if (origToks.isNotEmpty) {
++          score += ((overlap * 22) / origToks.length).round();
++        }
++      }
++    }
++
++    if (original.duration > 0 && candidate.duration > 0) {
++      final diff = (original.duration - candidate.duration).abs();
++      if (diff <= 3) {
++        score += 20;
++      } else if (diff <= 10) {
++        score += 12;
++      } else if (diff <= 25) {
++        score += 4;
++      } else if (diff > 60) {
++        score -= 10;
++      }
++    }
++
++    final origIsrc = (original.isrc ?? '').trim();
++    final candIsrc = (candidate.isrc ?? '').trim();
++    if (origIsrc.isNotEmpty &&
++        candIsrc.isNotEmpty &&
++        origIsrc.toLowerCase() == candIsrc.toLowerCase()) {
++      score += 15;
++    }
++
++    return score;
++  }
++}
+diff --git a/lib/widgets/download_substitute_sheet.dart b/lib/widgets/download_substitute_sheet.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/widgets/download_substitute_sheet.dart
+@@ -0,0 +1,610 @@
++import 'dart:async';
++
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++import 'package:mornye/models/download_item.dart';
++import 'package:mornye/providers/download_queue_provider.dart';
++import 'package:mornye/providers/extension_provider.dart';
++import 'package:mornye/providers/settings_provider.dart';
++import 'package:mornye/services/download_substitute_service.dart';
++import 'package:mornye/widgets/app_bottom_sheet.dart';
++import 'package:mornye/widgets/app_loading_indicator.dart';
++import 'package:mornye/widgets/app_snack_bar.dart';
++import 'package:mornye/widgets/cached_cover_image.dart';
++
++/// Coordinates automatic and manual substitute picking for tracks that failed
++/// with [DownloadErrorType.notFound].
++class DownloadSubstituteFlow {
++  DownloadSubstituteFlow._();
++
++  static final Set<String> _promptedIds = <String>{};
++  static bool _isOpen = false;
++  static bool _pendingAutoOpen = false;
++
++  /// Listens to [downloadQueueProvider] and opens the substitute picker
++  /// automatically when a queue run finishes with unprompted `notFound` items.
++  static void listen(BuildContext context, WidgetRef ref) {
++    ref.listen<DownloadQueueState>(downloadQueueProvider, (previous, next) {
++      final finishedRun =
++          previous != null && previous.isProcessing && !next.isProcessing;
++      if (!finishedRun || next.isPaused || _isOpen || _pendingAutoOpen) {
++        return;
++      }
++      final unprompted = next.items
++          .where(
++            (item) =>
++                DownloadSubstituteService.isNotFoundFailure(item) &&
++                !_promptedIds.contains(item.id),
++          )
++          .toList(growable: false);
++      if (unprompted.isEmpty) return;
++
++      final isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? true;
++      if (!isCurrentRoute) {
++        // Let an active top route (such as PlaylistScreen) claim it first.
++        Future<void>.delayed(const Duration(milliseconds: 120), () {
++          if (!context.mounted || _isOpen || _pendingAutoOpen) return;
++          final currentState = ref.read(downloadQueueProvider);
++          if (currentState.isProcessing || currentState.isPaused) return;
++          final stillPending = currentState.items
++              .where(
++                (item) =>
++                    DownloadSubstituteService.isNotFoundFailure(item) &&
++                    !_promptedIds.contains(item.id),
++              )
++              .toList(growable: false);
++          if (stillPending.isEmpty) return;
++          _scheduleAutoOpen(context, ref, stillPending);
++        });
++        return;
++      }
++      _scheduleAutoOpen(context, ref, unprompted);
++    });
++  }
++
++  static void _scheduleAutoOpen(
++    BuildContext context,
++    WidgetRef ref,
++    List<DownloadItem> items,
++  ) {
++    if (_isOpen || _pendingAutoOpen) return;
++    _pendingAutoOpen = true;
++    WidgetsBinding.instance.addPostFrameCallback((_) async {
++      _pendingAutoOpen = false;
++      if (!context.mounted || _isOpen) return;
++      final currentItems = ref
++          .read(downloadQueueProvider)
++          .items
++          .where(
++            (item) =>
++                DownloadSubstituteService.isNotFoundFailure(item) &&
++                !_promptedIds.contains(item.id),
++          )
++          .toList(growable: false);
++      if (currentItems.isEmpty) return;
++      await openForItems(context, ref, currentItems);
++    });
++  }
++
++  /// Opens the substitute picker manually for all currently failed `notFound`
++  /// tracks in the queue.
++  static Future<void> openForAllNotFound(
++    BuildContext context,
++    WidgetRef ref,
++  ) async {
++    final items = ref
++        .read(downloadQueueProvider)
++        .items
++        .where(DownloadSubstituteService.isNotFoundFailure)
++        .toList(growable: false);
++    if (items.isEmpty) return;
++    await openForItems(context, ref, items);
++  }
++
++  /// Opens the substitute picker for a specific list of failed tracks.
++  static Future<void> openForItems(
++    BuildContext context,
++    WidgetRef ref,
++    List<DownloadItem> items,
++  ) async {
++    if (_isOpen || items.isEmpty || !context.mounted) return;
++    _isOpen = true;
++    for (final item in items) {
++      _promptedIds.add(item.id);
++    }
++    try {
++      await showAppModalBottomSheet<void>(
++        context: context,
++        useRootNavigator: true,
++        isScrollControlled: true,
++        builder: (sheetContext) => AppScrollableSheet(
++          builder: (innerContext, scrollController) => _DownloadSubstituteSheet(
++            items: items,
++            scrollController: scrollController,
++          ),
++        ),
++      );
++    } finally {
++      _isOpen = false;
++    }
++  }
++}
++
++class _DownloadSubstituteSheet extends ConsumerStatefulWidget {
++  const _DownloadSubstituteSheet({
++    required this.items,
++    required this.scrollController,
++  });
++
++  final List<DownloadItem> items;
++  final ScrollController scrollController;
++
++  @override
++  ConsumerState<_DownloadSubstituteSheet> createState() =>
++      _DownloadSubstituteSheetState();
++}
++
++class _DownloadSubstituteSheetState
++    extends ConsumerState<_DownloadSubstituteSheet> {
++  final _queryController = TextEditingController();
++  int _currentIndex = 0;
++  int _searchGeneration = 0;
++  bool _loading = true;
++  String? _searchError;
++  List<SubstituteCandidate> _candidates = const [];
++  int _replacedCount = 0;
++
++  DownloadItem get _currentItem => widget.items[_currentIndex];
++
++  @override
++  void initState() {
++    super.initState();
++    _loadForCurrentItem();
++  }
++
++  @override
++  void dispose() {
++    _queryController.dispose();
++    super.dispose();
++  }
++
++  Future<void> _loadForCurrentItem({String? customQuery}) async {
++    final generation = ++_searchGeneration;
++    final item = _currentItem;
++    final initialQueries = DownloadSubstituteService.buildFallbackQueries(
++      item.track,
++    );
++    if (customQuery == null) {
++      _queryController.text = initialQueries.isNotEmpty
++          ? initialQueries.first
++          : item.track.name;
++    }
++    if (mounted) {
++      setState(() {
++        _loading = true;
++        _searchError = null;
++        _candidates = const [];
++      });
++    }
++    try {
++      final result = await DownloadSubstituteService.searchForTrack(
++        original: item.track,
++        extensionState: ref.read(extensionProvider),
++        includeExtensions: ref.read(settingsProvider).useExtensionProviders,
++        customQuery: customQuery,
++      );
++      if (!mounted || generation != _searchGeneration) return;
++      if (customQuery == null && result.usedQuery.isNotEmpty) {
++        _queryController.text = result.usedQuery;
++      }
++      setState(() {
++        _loading = false;
++        _candidates = result.candidates;
++      });
++    } catch (error) {
++      if (!mounted || generation != _searchGeneration) return;
++      setState(() {
++        _loading = false;
++        _searchError = '$error';
++      });
++    }
++  }
++
++  void _selectSubstitute(SubstituteCandidate candidate) {
++    final original = _currentItem;
++    final queueNotifier = ref.read(downloadQueueProvider.notifier);
++    final service = DownloadSubstituteService.resolveDownloadService(
++      original: original,
++      substitute: candidate.track,
++      extensionState: ref.read(extensionProvider),
++    );
++    queueNotifier.removeItem(original.id);
++    queueNotifier.addToQueue(
++      candidate.track,
++      service,
++      qualityOverride: original.qualityOverride,
++      playlistName: original.playlistName,
++      playlistPosition: original.playlistPosition,
++    );
++    _replacedCount++;
++    _advanceOrClose();
++  }
++
++  void _removeOriginalAndAdvance() {
++    ref.read(downloadQueueProvider.notifier).removeItem(_currentItem.id);
++    _advanceOrClose();
++  }
++
++  void _advanceOrClose() {
++    if (_currentIndex + 1 < widget.items.length) {
++      setState(() {
++        _currentIndex++;
++      });
++      _loadForCurrentItem();
++      return;
++    }
++    if (mounted) {
++      Navigator.of(context).pop();
++      if (_replacedCount > 0) {
++        final msg = _replacedCount == 1
++            ? '1 sustituto agregado a la cola de descargas'
++            : '$_replacedCount sustitutos agregados a la cola de descargas';
++        showAppSnackBar(context, content: Text(msg));
++      }
++    }
++  }
++
++  String _formatDuration(int seconds) {
++    if (seconds <= 0) return '';
++    final m = seconds ~/ 60;
++    final s = seconds % 60;
++    return '$m:${s.toString().padLeft(2, '0')}';
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final colorScheme = theme.colorScheme;
++    final item = _currentItem;
++    final track = item.track;
++    final total = widget.items.length;
++    final title = total > 1
++        ? 'Elegir sustituto (${_currentIndex + 1} de $total)'
++        : 'Elegir sustituto';
++    final durationText = _formatDuration(track.duration);
++
++    return AppBottomSheet(
++      title: title,
++      child: Column(
++        mainAxisSize: MainAxisSize.min,
++        crossAxisAlignment: CrossAxisAlignment.stretch,
++        children: [
++          Padding(
++            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
++            child: Container(
++              padding: const EdgeInsets.all(12),
++              decoration: BoxDecoration(
++                color: colorScheme.errorContainer.withValues(alpha: 0.35),
++                borderRadius: BorderRadius.circular(14),
++                border: Border.all(
++                  color: colorScheme.error.withValues(alpha: 0.25),
++                ),
++              ),
++              child: Row(
++                children: [
++                  _CoverThumb(url: track.coverUrl, size: 46),
++                  const SizedBox(width: 12),
++                  Expanded(
++                    child: Column(
++                      crossAxisAlignment: CrossAxisAlignment.start,
++                      children: [
++                        Text(
++                          track.name,
++                          maxLines: 1,
++                          overflow: TextOverflow.ellipsis,
++                          style: theme.textTheme.titleSmall?.copyWith(
++                            fontWeight: FontWeight.w600,
++                          ),
++                        ),
++                        const SizedBox(height: 2),
++                        Text(
++                          [
++                            track.artistName,
++                            if (durationText.isNotEmpty) durationText,
++                            if (item.playlistName != null &&
++                                item.playlistName!.trim().isNotEmpty)
++                              item.playlistName!.trim(),
++                          ].join(' · '),
++                          maxLines: 1,
++                          overflow: TextOverflow.ellipsis,
++                          style: theme.textTheme.bodySmall?.copyWith(
++                            color: colorScheme.onSurfaceVariant,
++                          ),
++                        ),
++                        const SizedBox(height: 2),
++                        Text(
++                          'No se encontró coincidencia exacta',
++                          maxLines: 1,
++                          overflow: TextOverflow.ellipsis,
++                          style: theme.textTheme.labelSmall?.copyWith(
++                            color: colorScheme.error,
++                          ),
++                        ),
++                      ],
++                    ),
++                  ),
++                ],
++              ),
++            ),
++          ),
++          Padding(
++            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
++            child: TextField(
++              controller: _queryController,
++              textInputAction: TextInputAction.search,
++              onSubmitted: (value) => _loadForCurrentItem(customQuery: value),
++              decoration: InputDecoration(
++                hintText: 'Buscar canción sustituta...',
++                prefixIcon: const Icon(Icons.search_rounded),
++                suffixIcon: Row(
++                  mainAxisSize: MainAxisSize.min,
++                  children: [
++                    if (_queryController.text.isNotEmpty)
++                      IconButton(
++                        tooltip: 'Limpiar',
++                        icon: const Icon(Icons.close_rounded, size: 18),
++                        onPressed: () {
++                          _queryController.clear();
++                          setState(() {});
++                        },
++                      ),
++                    IconButton(
++                      tooltip: 'Buscar',
++                      icon: const Icon(Icons.arrow_forward_rounded, size: 20),
++                      onPressed: () => _loadForCurrentItem(
++                        customQuery: _queryController.text,
++                      ),
++                    ),
++                  ],
++                ),
++                isDense: true,
++                filled: true,
++                fillColor: colorScheme.surfaceContainerHigh,
++                border: OutlineInputBorder(
++                  borderRadius: BorderRadius.circular(14),
++                  borderSide: BorderSide.none,
++                ),
++              ),
++              onChanged: (_) => setState(() {}),
++            ),
++          ),
++          Flexible(
++            child: ConstrainedBox(
++              constraints: const BoxConstraints(minHeight: 180, maxHeight: 380),
++              child: _loading
++                  ? const Center(
++                      child: Padding(
++                        padding: EdgeInsets.all(24),
++                        child: Column(
++                          mainAxisSize: MainAxisSize.min,
++                          children: [
++                            AppLoadingIndicator(),
++                            SizedBox(height: 12),
++                            Text('Buscando alternativas en tus proveedores...'),
++                          ],
++                        ),
++                      ),
++                    )
++                  : _searchError != null
++                  ? Center(
++                      child: Padding(
++                        padding: const EdgeInsets.all(20),
++                        child: Column(
++                          mainAxisSize: MainAxisSize.min,
++                          children: [
++                            Text(
++                              'Error al buscar alternativas',
++                              style: theme.textTheme.titleSmall,
++                            ),
++                            const SizedBox(height: 6),
++                            Text(
++                              _searchError!,
++                              textAlign: TextAlign.center,
++                              style: theme.textTheme.bodySmall?.copyWith(
++                                color: colorScheme.onSurfaceVariant,
++                              ),
++                            ),
++                            const SizedBox(height: 12),
++                            FilledButton.tonal(
++                              onPressed: () => _loadForCurrentItem(
++                                customQuery: _queryController.text,
++                              ),
++                              child: const Text('Reintentar búsqueda'),
++                            ),
++                          ],
++                        ),
++                      ),
++                    )
++                  : _candidates.isEmpty
++                  ? Center(
++                      child: Padding(
++                        padding: const EdgeInsets.all(24),
++                        child: Text(
++                          'No se encontraron coincidencias.\nPrueba editar el título o quitar el artista arriba.',
++                          textAlign: TextAlign.center,
++                          style: theme.textTheme.bodyMedium?.copyWith(
++                            color: colorScheme.onSurfaceVariant,
++                          ),
++                        ),
++                      ),
++                    )
++                  : ListView.separated(
++                      controller: widget.scrollController,
++                      shrinkWrap: true,
++                      padding: const EdgeInsets.symmetric(horizontal: 12),
++                      itemCount: _candidates.length,
++                      separatorBuilder: (_, _) => Divider(
++                        height: 1,
++                        indent: 68,
++                        color: colorScheme.outlineVariant.withValues(
++                          alpha: 0.35,
++                        ),
++                      ),
++                      itemBuilder: (context, index) {
++                        final candidate = _candidates[index];
++                        final candTrack = candidate.track;
++                        final candDuration = _formatDuration(
++                          candTrack.duration,
++                        );
++                        return ListTile(
++                          contentPadding: const EdgeInsets.symmetric(
++                            horizontal: 8,
++                            vertical: 4,
++                          ),
++                          leading: _CoverThumb(
++                            url: candTrack.coverUrl,
++                            size: 48,
++                          ),
++                          title: Text(
++                            candTrack.name,
++                            maxLines: 1,
++                            overflow: TextOverflow.ellipsis,
++                            style: theme.textTheme.bodyMedium?.copyWith(
++                              fontWeight: FontWeight.w600,
++                            ),
++                          ),
++                          subtitle: Column(
++                            crossAxisAlignment: CrossAxisAlignment.start,
++                            mainAxisSize: MainAxisSize.min,
++                            children: [
++                              Text(
++                                [
++                                  candTrack.artistName,
++                                  if (candTrack.albumName.trim().isNotEmpty)
++                                    candTrack.albumName.trim(),
++                                ].join(' · '),
++                                maxLines: 1,
++                                overflow: TextOverflow.ellipsis,
++                                style: theme.textTheme.bodySmall?.copyWith(
++                                  color: colorScheme.onSurfaceVariant,
++                                ),
++                              ),
++                              const SizedBox(height: 3),
++                              Row(
++                                children: [
++                                  Container(
++                                    padding: const EdgeInsets.symmetric(
++                                      horizontal: 6,
++                                      vertical: 2,
++                                    ),
++                                    decoration: BoxDecoration(
++                                      color: candidate.canDownloadDirectly
++                                          ? colorScheme.primaryContainer
++                                          : colorScheme.surfaceContainerHighest,
++                                      borderRadius: BorderRadius.circular(6),
++                                    ),
++                                    child: Text(
++                                      candidate.providerName,
++                                      style: theme.textTheme.labelSmall
++                                          ?.copyWith(
++                                            color: candidate.canDownloadDirectly
++                                                ? colorScheme.onPrimaryContainer
++                                                : colorScheme.onSurfaceVariant,
++                                            fontWeight: FontWeight.w600,
++                                          ),
++                                    ),
++                                  ),
++                                  if (candDuration.isNotEmpty) ...[
++                                    const SizedBox(width: 8),
++                                    Text(
++                                      candDuration,
++                                      style: theme.textTheme.labelSmall
++                                          ?.copyWith(
++                                            color: colorScheme.onSurfaceVariant,
++                                          ),
++                                    ),
++                                  ],
++                                ],
++                              ),
++                            ],
++                          ),
++                          trailing: Icon(
++                            Icons.download_rounded,
++                            color: colorScheme.primary,
++                          ),
++                          onTap: () => _selectSubstitute(candidate),
++                        );
++                      },
++                    ),
++            ),
++          ),
++          Padding(
++            padding: EdgeInsets.fromLTRB(
++              16,
++              10,
++              16,
++              12 + MediaQuery.viewInsetsOf(context).bottom,
++            ),
++            child: Row(
++              children: [
++                TextButton(
++                  onPressed: _removeOriginalAndAdvance,
++                  style: TextButton.styleFrom(
++                    foregroundColor: colorScheme.error,
++                  ),
++                  child: const Text('Quitar'),
++                ),
++                const Spacer(),
++                TextButton(
++                  onPressed: _advanceOrClose,
++                  child: Text(
++                    _currentIndex + 1 < total ? 'Omitir' : 'Cerrar',
++                  ),
++                ),
++              ],
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++class _CoverThumb extends StatelessWidget {
++  const _CoverThumb({required this.url, required this.size});
++
++  final String? url;
++  final double size;
++
++  @override
++  Widget build(BuildContext context) {
++    final colorScheme = Theme.of(context).colorScheme;
++    final placeholder = Container(
++      width: size,
++      height: size,
++      color: colorScheme.surfaceContainerHighest,
++      child: Icon(
++        Icons.music_note_rounded,
++        size: size * 0.5,
++        color: colorScheme.onSurfaceVariant,
++      ),
++    );
++    final trimmed = (url ?? '').trim();
++    return ClipRRect(
++      borderRadius: BorderRadius.circular(8),
++      child: SizedBox(
++        width: size,
++        height: size,
++        child: trimmed.isEmpty
++            ? placeholder
++            : CachedCoverImage(
++                imageUrl: trimmed,
++                fit: BoxFit.cover,
++                memCacheWidth: (size * 2).round(),
++                placeholder: (_, _) => placeholder,
++                errorWidget: (_, _, _) => placeholder,
++              ),
++      ),
++    );
++  }
++}
