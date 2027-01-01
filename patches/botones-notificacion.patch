@@ -1,7 +1,7 @@
 diff --git a/android/app/src/main/kotlin/com/zarz/mornye/MornyeApplication.kt b/android/app/src/main/kotlin/com/zarz/mornye/MornyeApplication.kt
 --- a/android/app/src/main/kotlin/com/zarz/mornye/MornyeApplication.kt
 +++ b/android/app/src/main/kotlin/com/zarz/mornye/MornyeApplication.kt
-@@ -43,6 +43,12 @@
+@@ -48,6 +48,12 @@
                  "drawable/ic_widget_next" -> R.drawable.ic_widget_next
                  "drawable/ic_widget_play" -> R.drawable.ic_widget_play
                  "drawable/ic_widget_pause" -> R.drawable.ic_widget_pause
@@ -19,12 +19,12 @@ diff --git a/android/app/src/main/res/raw/notification_keep.xml b/android/app/sr
 +++ b/android/app/src/main/res/raw/notification_keep.xml
 @@ -1,2 +1,2 @@
  <resources xmlns:tools="http://schemas.android.com/tools"
--    tools:keep="@drawable/ic_notification_*,@drawable/ic_widget_previous,@drawable/ic_widget_next,@drawable/ic_widget_play,@drawable/ic_widget_pause" />
-+    tools:keep="@drawable/ic_notification_*,@drawable/ic_widget_previous,@drawable/ic_widget_next,@drawable/ic_widget_play,@drawable/ic_widget_pause,@drawable/ic_widget_repeat,@drawable/ic_widget_repeat_one" />
+-    tools:keep="@drawable/ic_notification_*,@drawable/ic_browse_*,@drawable/ic_widget_previous,@drawable/ic_widget_next,@drawable/ic_widget_play,@drawable/ic_widget_pause" />
++    tools:keep="@drawable/ic_notification_*,@drawable/ic_browse_*,@drawable/ic_widget_previous,@drawable/ic_widget_next,@drawable/ic_widget_play,@drawable/ic_widget_pause,@drawable/ic_widget_repeat,@drawable/ic_widget_repeat_one" />
 diff --git a/lib/main.dart b/lib/main.dart
 --- a/lib/main.dart
 +++ b/lib/main.dart
-@@ -65,6 +65,7 @@
+@@ -72,6 +72,7 @@
  import 'package:mornye/services/lock_player_service.dart';
  import 'package:mornye/services/media_library_browser.dart';
  import 'package:mornye/services/music_player_service.dart';
@@ -32,7 +32,7 @@ diff --git a/lib/main.dart b/lib/main.dart
  import 'package:mornye/services/playback_notification.dart';
  import 'package:mornye/services/player_widget_service.dart';
  import 'package:mornye/screens/library_hit_page.dart';
-@@ -259,6 +260,7 @@
+@@ -277,6 +278,7 @@
        };
  
        final prefs = await preferences;
@@ -40,7 +40,7 @@ diff --git a/lib/main.dart b/lib/main.dart
        PageChoices.restore(prefs);
        var bootstrapSettings = loadBootstrapSettings(prefs);
        // The SAF check overlaps the install marker read. An installation
-@@ -563,6 +565,7 @@
+@@ -601,6 +603,7 @@
      final prefs = await SharedPreferences.getInstance();
      // An Activity that attached meanwhile runs the full startup instead.
      if (isActivityAttached(WidgetsBinding.instance)) return;
@@ -48,7 +48,7 @@ diff --git a/lib/main.dart b/lib/main.dart
      final settings = loadBootstrapSettings(prefs);
      final runtime = musicPlayerRuntime
        ..configure(settings)
-@@ -580,6 +583,7 @@
+@@ -620,6 +623,7 @@
          unfavoriteLabel: l10n.trackOptionRemoveFromLoved,
          shuffleOnLabel: l10n.nowPlayingShuffleOn,
          shuffleOffLabel: l10n.nowPlayingPlayInOrder,
@@ -59,15 +59,15 @@ diff --git a/lib/main.dart b/lib/main.dart
 diff --git a/lib/providers/app_backup_provider.dart b/lib/providers/app_backup_provider.dart
 --- a/lib/providers/app_backup_provider.dart
 +++ b/lib/providers/app_backup_provider.dart
-@@ -26,6 +26,7 @@
+@@ -28,6 +28,7 @@
  import 'package:mornye/services/backup_service.dart';
  import 'package:mornye/services/history_database.dart';
  import 'package:mornye/services/learning_backup.dart';
 +import 'package:mornye/services/notification_controls_prefs.dart';
+ import 'package:mornye/services/look_pictures.dart';
  import 'package:mornye/services/song_bpm.dart' show SongBpmStore;
  import 'package:mornye/services/song_gain_store.dart';
- import 'package:mornye/services/song_tempo_store.dart';
-@@ -99,6 +100,8 @@
+@@ -102,6 +103,8 @@
    return {
      if (settings) ...{
        themeBackupKey: ?ThemeNotifier.exportStored(prefs),
@@ -76,7 +76,7 @@ diff --git a/lib/providers/app_backup_provider.dart b/lib/providers/app_backup_p
        SongTempoStore.backupKey: ?await SongTempoStore.instance.exportJson(),
        SongGainStore.backupKey: ?await SongGainStore.instance.exportJson(),
        SongBpmStore.backupKey: ?await SongBpmStore.instance.exportJson(),
-@@ -187,6 +190,8 @@
+@@ -193,6 +196,8 @@
      DesktopBindings.prefsKey: desktopBindings.restoreFromBackup,
      themeBackupKey: (saved) =>
          read(themeProvider.notifier).restoreFromBackup(saved),
@@ -115,15 +115,15 @@ diff --git a/lib/providers/playback_notification_provider.dart b/lib/providers/p
 diff --git a/lib/screens/settings/playback_settings_page.dart b/lib/screens/settings/playback_settings_page.dart
 --- a/lib/screens/settings/playback_settings_page.dart
 +++ b/lib/screens/settings/playback_settings_page.dart
-@@ -40,6 +40,7 @@
+@@ -42,6 +42,7 @@
  import 'package:mornye/services/suggestion_outcomes.dart';
  import 'package:mornye/screens/listening_statistics_screen.dart';
  import 'package:mornye/screens/equalizer_screen.dart';
 +import 'package:mornye/screens/settings/notification_buttons_page.dart';
- import 'package:mornye/screens/settings/windows_dolby_setting_item.dart';
- import 'package:mornye/theme/app_tokens.dart';
- import 'package:mornye/theme/mornye_theme.dart';
-@@ -145,6 +146,7 @@
+ import 'package:mornye/screens/player_look/player_looks_page.dart'
+     show openPlayerLooks;
+ import 'package:mornye/screens/settings/song_mixer_settings_page.dart';
+@@ -156,6 +157,7 @@
          l10n.settingsSkipForward: controls,
          l10n.settingsResumeRewind: controls,
          l10n.musicHaptics: controls,
@@ -131,23 +131,23 @@ diff --git a/lib/screens/settings/playback_settings_page.dart b/lib/screens/sett
          l10n.sectionAudioOutput: output,
          l10n.newPlaybackEngine: output,
          l10n.spatialAudio: output,
-@@ -548,6 +550,7 @@
-           if (!isDesktopPlatform) ...[_pauseOnMuteRow(), _headphoneResumeRow()],
+@@ -566,6 +568,7 @@
+           ],
            _shuffleWhenEmptyRow(),
            if (recentsOption) _stopWhenClearedRow(),
 +          if (Platform.isAndroid) _notificationButtonsRow(),
          ],
        ),
        ...settingsSectionSlivers(
-@@ -907,6 +910,7 @@
-         if (!isDesktopPlatform) ...[_headphoneResumeRow(), _pauseOnMuteRow()],
+@@ -947,6 +950,7 @@
+         ],
          _shuffleWhenEmptyRow(),
          if (recentsOption) _stopWhenClearedRow(),
 +        if (Platform.isAndroid) _notificationButtonsRow(),
        ],
      ),
      ...settingsSectionSlivers(
-@@ -1337,6 +1341,14 @@
+@@ -1419,6 +1423,14 @@
      onChanged: (value) =>
          ref.read(settingsProvider.notifier).setShuffleLibraryWhenEmpty(value),
      showDivider: recentsOption,
@@ -165,7 +165,7 @@ diff --git a/lib/screens/settings/playback_settings_page.dart b/lib/screens/sett
 diff --git a/lib/services/music_player_service.dart b/lib/services/music_player_service.dart
 --- a/lib/services/music_player_service.dart
 +++ b/lib/services/music_player_service.dart
-@@ -1728,6 +1728,7 @@
+@@ -1843,6 +1843,7 @@
            playing: playing,
            item: mediaItem.value,
            shuffle: _shuffle,
@@ -173,7 +173,7 @@ diff --git a/lib/services/music_player_service.dart b/lib/services/music_player_
          ),
          systemActions: _systemActions(mediaKindOf(mediaItem.value)),
          androidCompactActionIndices: _runtime.notification.compactIndices(
-@@ -1764,6 +1765,7 @@
+@@ -1879,6 +1880,7 @@
            playing: state.playing,
            item: mediaItem.value,
            shuffle: _shuffle,
@@ -181,7 +181,7 @@ diff --git a/lib/services/music_player_service.dart b/lib/services/music_player_
          ),
          androidCompactActionIndices: _runtime.notification.compactIndices(
            mediaItem.value,
-@@ -1836,6 +1838,22 @@
+@@ -1951,6 +1953,22 @@
          _log.w('Notification shuffle failed: $error');
        } finally {
          _changingNotificationShuffle = false;

@@ -569,7 +569,7 @@ diff --git a/android/app/src/main/kotlin/com/zarz/mornye/MainActivitySafCalls.kt
 diff --git a/lib/providers/download_queue_provider.dart b/lib/providers/download_queue_provider.dart
 --- a/lib/providers/download_queue_provider.dart
 +++ b/lib/providers/download_queue_provider.dart
-@@ -91,6 +91,7 @@
+@@ -92,6 +92,7 @@
      show HistoryLookupRequest, HistoryBatchLookupRequest;
  export 'package:mornye/services/library_reorganizer.dart'
      show
@@ -580,7 +580,7 @@ diff --git a/lib/providers/download_queue_provider.dart b/lib/providers/download
 diff --git a/lib/providers/download_queue_provider_reorganize.dart b/lib/providers/download_queue_provider_reorganize.dart
 --- a/lib/providers/download_queue_provider_reorganize.dart
 +++ b/lib/providers/download_queue_provider_reorganize.dart
-@@ -306,6 +306,41 @@
+@@ -318,6 +318,41 @@
        }
        if (_queueProcessingGate.leave() && ref.mounted) {
          Future.microtask(_processQueue);
@@ -1162,25 +1162,22 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 -      return _Outcome.failed;
 -    }
 -    // Sidecars are optional, but never overwrite another song's lyrics.
+-    if (await oldLyrics.exists()) {
 +      return (
 +        outcome: _Outcome.failed,
 +        reason: 'El archivo cambió mientras se movía; se conservaron ambas copias',
 +      );
 +    }
--    if (await oldLyrics.exists()) {
--      try {
++    // Ensure the song's .lrc always moves into the exact same folder as the song.
++    File? resolvedOldLyrics = await oldLyrics.exists() ? oldLyrics : null;
++    if (resolvedOldLyrics == null) {
++      final expectedLower = p.basename(oldLyrics.path).toLowerCase();
+       try {
 -        await _copyExclusive(oldLyrics, File(newLyricsPath));
 -        await oldLyrics.delete();
 -      } catch (e) {
 -        _log.w('Kept original lyrics sidecar for ${move.sourcePath}: $e');
 -        return _Outcome.failed;
--      }
--    }
-+    // Ensure the song's .lrc always moves into the exact same folder as the song.
-+    File? resolvedOldLyrics = await oldLyrics.exists() ? oldLyrics : null;
-+    if (resolvedOldLyrics == null) {
-+      final expectedLower = p.basename(oldLyrics.path).toLowerCase();
-+      try {
 +        await for (final entity in Directory(p.dirname(source.path)).list(
 +          followLinks: false,
 +        )) {
@@ -1210,8 +1207,8 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 +        } catch (e) {
 +          _log.w('Kept original lyrics sidecar for ${move.sourcePath}: $e');
 +        }
-+      }
-+    }
+       }
+     }
      await source.delete();
      vacatedDirs.add(p.dirname(plainWindowsPath(source.path)));
 -    return _Outcome.moved;
@@ -1310,7 +1307,11 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 +    void Function(int percent, String detail)? onProgress,
 +    bool Function()? isCancelled,
 +  }) async {
-+    final normalizedRoot = p.normalize(plainWindowsPath(root));
+     final normalizedRoot = p.normalize(plainWindowsPath(root));
+-    // Deepest first so parents are checked after their children.
+-    final ordered =
+-        dirs.map((dir) => p.normalize(plainWindowsPath(dir))).toSet().toList()
+-          ..sort((a, b) => b.length.compareTo(a.length));
 +    final rootDir = Directory(normalizedRoot);
 +    if (!await rootDir.exists()) {
 +      return (syncedLyrics: 0, removedEmptyDirs: 0, cancelled: false);
@@ -1560,11 +1561,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
 +    String root,
 +    Set<String> hintDirs,
 +  ) async {
-     final normalizedRoot = p.normalize(plainWindowsPath(root));
--    // Deepest first so parents are checked after their children.
--    final ordered =
--        dirs.map((dir) => p.normalize(plainWindowsPath(dir))).toSet().toList()
--          ..sort((a, b) => b.length.compareTo(a.length));
++    final normalizedRoot = p.normalize(plainWindowsPath(root));
 +    final rootDir = Directory(normalizedRoot);
 +    if (!await rootDir.exists()) return 0;
 +
@@ -1711,7 +1708,7 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
    }
  
    Future<bool> _moveSafLyrics(
-@@ -605,19 +1161,31 @@
+@@ -605,17 +1161,29 @@
          fileName: lyricsSidecarName(move.sourceFileName),
        );
        if (oldUri == null) return true;
@@ -1743,12 +1740,10 @@ diff --git a/lib/services/library_reorganizer.dart b/lib/services/library_reorga
          await saf.delete(created.uri);
          return false;
        }
-       return await saf.delete(oldUri);
-     } catch (e) {
 diff --git a/lib/services/platform_bridge.dart b/lib/services/platform_bridge.dart
 --- a/lib/services/platform_bridge.dart
 +++ b/lib/services/platform_bridge.dart
-@@ -1376,6 +1376,112 @@
+@@ -1427,6 +1427,112 @@
    static Future<bool> safDelete(String uri) =>
        _invokeAs('safDelete', {'uri': uri});
  
