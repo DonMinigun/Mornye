@@ -1,370 +1,3 @@
-diff --git a/lib/providers/word_timing_provider.dart b/lib/providers/word_timing_provider.dart
---- a/lib/providers/word_timing_provider.dart
-+++ b/lib/providers/word_timing_provider.dart
-@@ -6,6 +6,7 @@
- import 'package:mornye/providers/settings_provider.dart';
- import 'package:mornye/providers/song_lyrics_offset_provider.dart';
- import 'package:mornye/services/audio_analysis_jobs.dart';
-+import 'package:mornye/services/lyrics_sidecar.dart';
- import 'package:mornye/services/media_kind.dart';
- import 'package:mornye/services/word_timing/song_word_timer.dart';
- import 'package:mornye/services/word_timing/word_times.dart';
-@@ -197,6 +198,7 @@
- class WordTiming extends Notifier<WordTimingState> {
-   final _lookedUp = <String>{};
-   final _tried = <String>{};
-+  final _lrcWritten = <String>{};
-   final _languages = Expando<({WordTimingLanguage? value})>();
-   final _applied = Expando<(WordTimes, ParsedLyrics)>();
-   int _run = 0;
-@@ -309,7 +311,14 @@
-       return;
-     }
-     final key = wordTimesKey(metadata.lyrics);
--    if (state.songs.containsKey(key) || _tried.contains(key)) return;
-+    final existing = state.songs[key];
-+    if (existing != null) {
-+      if (!existing.missed && existing.shown) {
-+        unawaited(_persistEnhancedLrc(metadata.source!, metadata.lyrics, existing));
-+      }
-+      return;
-+    }
-+    if (_tried.contains(key)) return;
-     final request = _requestOf(metadata);
-     if (state.job != null) {
-       if (state.job?.song != key) _next = () => unawaited(_timeSeen(request));
-@@ -334,7 +343,14 @@
-       _tried.remove(key);
-       return;
-     }
--    if (await _lookUp(key) != null || !ref.mounted || state.job != null) return;
-+    final stored = await _lookUp(key);
-+    if (stored != null) {
-+      if (!stored.missed && stored.shown) {
-+        unawaited(_persistEnhancedLrc(request.source, request.lyrics, stored));
-+      }
-+      return;
-+    }
-+    if (!ref.mounted || state.job != null) return;
-     await _time(request, language, asked: false);
-   }
- 
-@@ -395,6 +411,9 @@
-         );
-         if (times != null) {
-           unawaited(ref.read(wordTimesStoreProvider).write(key, times));
-+          if (!times.missed) {
-+            unawaited(_persistEnhancedLrc(request.source, request.lyrics, times));
-+          }
-         }
-         final next = _next;
-         _next = null;
-@@ -414,4 +433,32 @@
-     }
-     ref.read(songWordTimerProvider).cancel();
-   }
-+
-+  /// Updates the song's `.lrc` sidecar file directly with `<mm:ss.xx>` word
-+  /// timestamps so future plays and other players read word-by-word lyrics
-+  /// immediately without re-analyzing the audio.
-+  Future<void> _persistEnhancedLrc(
-+    String source,
-+    ParsedLyrics original,
-+    WordTimes times,
-+  ) async {
-+    if (times.missed || !times.shown) return;
-+    const store = LyricsSidecarStore(extension: lrcExtension);
-+    if (!store.canWrite(source)) return;
-+    final key = wordTimesKey(original);
-+    final token = '$source|$key';
-+    if (!_lrcWritten.add(token)) return;
-+    if (_lrcWritten.length > 500) _lrcWritten.remove(_lrcWritten.first);
-+    try {
-+      final timed = lyricsWithWordTimes(original, times);
-+      if (!timed.wordSynced) return;
-+      final content = buildEnhancedLrc(timed);
-+      if (content.trim().isEmpty) return;
-+      await store.write(source, content);
-+      _log.i('Updated .lrc with word-by-word timing for $source');
-+    } catch (error) {
-+      _lrcWritten.remove(token);
-+      _log.w('Could not update .lrc with word timing: ${error.runtimeType}');
-+    }
-+  }
- }
-diff --git a/lib/services/lyrics_sidecar.dart b/lib/services/lyrics_sidecar.dart
---- a/lib/services/lyrics_sidecar.dart
-+++ b/lib/services/lyrics_sidecar.dart
-@@ -74,6 +74,29 @@
-             lrc.toLrc()
-       : _lrcOf(shown);
-   return '$_mlrcHeader\n$body\n';
-+}
-+
-+/// Standard `.lrc` text with `<mm:ss.xx>` inline word timestamps when present,
-+/// omitting `.mlrc`-only headers and supplement tags so any player can read it.
-+String buildEnhancedLrc(ParsedLyrics lyrics) {
-+  final lines = lyricsWithPlainLines(lyrics).lines;
-+  final out = <String>[];
-+  if (!lyrics.synced) {
-+    for (final line in lines) {
-+      out.add(line.text);
-+    }
-+    return out.isEmpty ? '' : '${out.join('\n')}\n';
-+  }
-+  for (final line in lines) {
-+    final content = _lineContent(line);
-+    if (line.isBackground) {
-+      if (out.isNotEmpty) out.add('[bg:$content]');
-+      continue;
-+    }
-+    final voice = line.voice == null ? '' : 'v${line.voice!.index + 1}: ';
-+    out.add('[${formatLyricsTime(line.time)}]$voice$content');
-+  }
-+  return out.isEmpty ? '' : '${out.join('\n')}\n';
- }
- 
- String _lrcOf(ParsedLyrics lyrics) {
-diff --git a/lib/services/word_timing/word_times.dart b/lib/services/word_timing/word_times.dart
---- a/lib/services/word_timing/word_times.dart
-+++ b/lib/services/word_timing/word_times.dart
-@@ -173,7 +173,7 @@
- /// Keeps the word times of songs in one file of this device, apart from the
- /// lyrics themselves. The songs played longest ago leave first.
- class WordTimesStore {
--  WordTimesStore({Future<Directory> Function()? root, this.maxSongs = 1000})
-+  WordTimesStore({Future<Directory> Function()? root, this.maxSongs = 10000})
-     : _root = root ?? getApplicationSupportDirectory;
- 
-   final Future<Directory> Function() _root;
-diff --git a/lib/widgets/player_look/look_title.dart b/lib/widgets/player_look/look_title.dart
---- a/lib/widgets/player_look/look_title.dart
-+++ b/lib/widgets/player_look/look_title.dart
-@@ -13,6 +13,7 @@
- import 'package:mornye/widgets/player_look/look_controls.dart';
- import 'package:mornye/widgets/player_look/look_playback.dart';
- import 'package:mornye/widgets/player_look/look_words.dart';
-+import 'package:mornye/widgets/player_lyrics.dart';
- 
- double lookArtistSize(double size) => (size * .5).clamp(13.0, 34.0);
- 
-@@ -138,17 +139,32 @@
-       style: style,
-     );
-     if (!widget.lyric) return artist;
-+    final textAlign = switch (widget.align) {
-+      < .25 => TextAlign.left,
-+      > .75 => TextAlign.right,
-+      _ => TextAlign.center,
-+    };
-     return LookLyricClock(
--      builder: (context, lines, index, _) {
--        final text = index < 0 || index >= lines.length
--            ? ''
--            : lines[index].text.trim();
-+      builder: (context, lines, index, position) {
-+        final line = index < 0 || index >= lines.length ? null : lines[index];
-+        final text = line?.text.trim() ?? '';
-         return lookLyricFade(
-           context,
-           line: text.isEmpty ? 'artist' : index,
-           alignment: Alignment(widget.align * 2 - 1, 0),
-           child: text.isEmpty
-               ? artist
-+              : line != null &&
-+                    line.hasWordTiming &&
-+                    LookStill.moves(context)
-+              ? WordTimedLyricLine(
-+                  line: line,
-+                  initialPosition: position,
-+                  seekPreview: playback.seekPreview,
-+                  style: style.copyWith(color: scheme.primary),
-+                  maxLines: 1,
-+                  textAlign: textAlign,
-+                )
-               : Text(
-                   text,
-                   maxLines: 1,
-diff --git a/lib/widgets/player_look/look_words.dart b/lib/widgets/player_look/look_words.dart
---- a/lib/widgets/player_look/look_words.dart
-+++ b/lib/widgets/player_look/look_words.dart
-@@ -8,7 +8,9 @@
- import 'package:mornye/providers/lyrics_output_offset_provider.dart';
- import 'package:mornye/providers/lyrics_translation_provider.dart';
- import 'package:mornye/providers/music_player_provider.dart';
-+import 'package:mornye/providers/settings_provider.dart';
- import 'package:mornye/providers/song_lyrics_offset_provider.dart';
-+import 'package:mornye/providers/word_timing_provider.dart';
- import 'package:mornye/theme/app_motion.dart';
- import 'package:mornye/theme/app_theme.dart';
- import 'package:mornye/theme/material_motion.dart';
-@@ -230,12 +232,14 @@
-     }
-     final output = ref.watch(lyricsOutputOffsetMsProvider);
-     final songs = ref.watch(songLyricsOffsetsProvider);
-+    ref.watch(settingsProvider.select((settings) => settings.lyricsTimeWords));
-     ref.watch(lyricsTranslationProvider.select((state) => state.results));
-     final translation = ref.read(lyricsTranslationProvider.notifier);
-     final metadata = LookPlayback.of(context).metadata;
-     return ListenableBuilder(
-       listenable: metadata,
-       builder: (context, _) {
-+        if (_live) ref.read(wordTimingProvider.notifier).seen(metadata);
-         final offset =
-             output +
-             (songs[songLyricsOffsetKeyOf(metadata.item)]?.offsetMs ?? 0);
-@@ -423,11 +427,12 @@
-     child: LookLyricClock(
-       builder: (context, lines, index, position) =>
-           size.height < _low || lines.isEmpty
--          ? _single(context, lines, index)
-+          ? _single(context, lines, index, position)
-           : _LyricLines(
-               size: size,
-               lines: lines,
-               index: index,
-+              position: position,
-               large: large,
-               moves:
-                   LookStill.moves(context) &&
-@@ -436,26 +441,43 @@
-     ),
-   );
- 
--  Widget _single(BuildContext context, List<LyricLine> lines, int index) {
--    final text = lines.isEmpty
--        ? sample ?? ''
--        : index < 0 || index >= lines.length
--        ? ''
--        : lines[index].text.trim();
-+  Widget _single(
-+    BuildContext context,
-+    List<LyricLine> lines,
-+    int index,
-+    Duration position,
-+  ) {
-+    final playback = LookPlayback.of(context);
-+    final line = lines.isEmpty || index < 0 || index >= lines.length
-+        ? null
-+        : lines[index];
-+    final text = lines.isEmpty ? sample ?? '' : line?.text.trim() ?? '';
-+    final style = Theme.of(context).textTheme.titleMedium!.copyWith(
-+      fontSize: (size.height * .45).clamp(15, 22),
-+      height: 1.3,
-+      fontWeight: FontWeight.w600,
-+      color: Theme.of(context).colorScheme.primary,
-+    );
-     return lookLyricFade(
-       context,
-       line: (index, text),
--      child: Text(
--        text,
--        maxLines: 1,
--        overflow: TextOverflow.ellipsis,
--        style: Theme.of(context).textTheme.titleMedium!.copyWith(
--          fontSize: (size.height * .45).clamp(15, 22),
--          height: 1.3,
--          fontWeight: FontWeight.w600,
--          color: Theme.of(context).colorScheme.primary,
--        ),
--      ),
-+      child: line != null &&
-+              line.hasWordTiming &&
-+              text.isNotEmpty &&
-+              LookStill.moves(context)
-+          ? WordTimedLyricLine(
-+              line: line,
-+              initialPosition: position,
-+              seekPreview: playback.seekPreview,
-+              style: style,
-+              maxLines: 1,
-+            )
-+          : Text(
-+              text,
-+              maxLines: 1,
-+              overflow: TextOverflow.ellipsis,
-+              style: style,
-+            ),
-     );
-   }
- }
-@@ -465,6 +487,7 @@
-     required this.size,
-     required this.lines,
-     required this.index,
-+    required this.position,
-     required this.large,
-     required this.moves,
-   });
-@@ -472,6 +495,7 @@
-   final Size size;
-   final List<LyricLine> lines;
-   final int index;
-+  final Duration position;
-   final bool large;
-   final bool moves;
- 
-@@ -586,8 +610,17 @@
-     Widget row(int i) {
-       final line = widget.lines[i];
-       final text = line.text.trim();
-+      final active = i == widget.index;
-       final opacity = i == _index ? 1.0 : .44;
--      final label = Text(text.isEmpty ? '•••' : text, style: style);
-+      final Widget label =
-+          active && line.hasWordTiming && text.isNotEmpty && widget.moves
-+          ? WordTimedLyricLine(
-+              line: line,
-+              initialPosition: widget.position,
-+              seekPreview: playback.seekPreview,
-+              style: style,
-+            )
-+          : Text(text.isEmpty ? '•••' : text, style: style);
-       return IndexedSemantics(
-         index: i,
-         child: GestureDetector(
-diff --git a/lib/widgets/library_track_selection_bar.dart b/lib/widgets/library_track_selection_bar.dart
---- a/lib/widgets/library_track_selection_bar.dart
-+++ b/lib/widgets/library_track_selection_bar.dart
-@@ -1,12 +1,14 @@
- import 'package:material_ui/material_ui.dart';
- import 'package:flutter_riverpod/flutter_riverpod.dart';
- import 'package:mornye/controllers/batch_track_actions.dart';
-+import 'package:mornye/controllers/batch_word_timing_actions.dart';
- import 'package:mornye/controllers/local_track_batch_actions.dart';
- import 'package:mornye/l10n/l10n.dart';
- import 'package:mornye/models/library_database_models.dart';
- import 'package:mornye/models/unified_library_item.dart';
- import 'package:mornye/services/local_track_redownload_service.dart';
- import 'package:mornye/theme/mornye_theme.dart';
-+import 'package:mornye/utils/android_tv.dart';
- import 'package:mornye/utils/desktop_platform.dart';
- import 'package:mornye/widgets/desktop/context_menu.dart';
- import 'package:mornye/widgets/desktop/library_track_menu.dart';
-@@ -322,6 +324,23 @@
-         ),
-       tagTool(ReEnrichTask.editDetails),
-       tagTool(ReEnrichTask.findLyrics),
-+      if (playbackActions case LibrarySelectionPlaybackActions(:final items)
-+          when !isAndroidTv)
-+        SelectionActionButton(
-+          icon: Icons.subtitles_outlined,
-+          label: phone
-+              ? 'Sincronizar .lrc palabra por palabra'
-+              : 'Sincronizar .lrc ($selectedCount)',
-+          onPressed: hasSelection
-+              ? () => runBatchWordTiming(
-+                  context,
-+                  items,
-+                  onExitSelectionMode: onClose,
-+                )
-+              : null,
-+          colorScheme: colorScheme,
-+          group: SelectionActionGroup.file,
-+        ),
-       tagTool(ReEnrichTask.reEnrich),
-       SelectionActionButton(
-         id: SelectionActionId.convert,
 diff --git a/lib/controllers/batch_word_timing_actions.dart b/lib/controllers/batch_word_timing_actions.dart
 new file mode 100644
 --- /dev/null
@@ -691,3 +324,974 @@ new file mode 100644
 +    timer.dispose();
 +  }
 +}
+diff --git a/lib/providers/word_timing_provider.dart b/lib/providers/word_timing_provider.dart
+--- a/lib/providers/word_timing_provider.dart
++++ b/lib/providers/word_timing_provider.dart
+@@ -6,6 +6,7 @@
+ import 'package:mornye/providers/settings_provider.dart';
+ import 'package:mornye/providers/song_lyrics_offset_provider.dart';
+ import 'package:mornye/services/audio_analysis_jobs.dart';
++import 'package:mornye/services/lyrics_sidecar.dart';
+ import 'package:mornye/services/media_kind.dart';
+ import 'package:mornye/services/word_timing/song_word_timer.dart';
+ import 'package:mornye/services/word_timing/word_times.dart';
+@@ -197,6 +198,7 @@
+ class WordTiming extends Notifier<WordTimingState> {
+   final _lookedUp = <String>{};
+   final _tried = <String>{};
++  final _lrcWritten = <String>{};
+   final _languages = Expando<({WordTimingLanguage? value})>();
+   final _applied = Expando<(WordTimes, ParsedLyrics)>();
+   int _run = 0;
+@@ -309,7 +311,14 @@
+       return;
+     }
+     final key = wordTimesKey(metadata.lyrics);
+-    if (state.songs.containsKey(key) || _tried.contains(key)) return;
++    final existing = state.songs[key];
++    if (existing != null) {
++      if (!existing.missed && existing.shown) {
++        unawaited(_persistEnhancedLrc(metadata.source!, metadata.lyrics, existing));
++      }
++      return;
++    }
++    if (_tried.contains(key)) return;
+     final request = _requestOf(metadata);
+     if (state.job != null) {
+       if (state.job?.song != key) _next = () => unawaited(_timeSeen(request));
+@@ -334,7 +343,14 @@
+       _tried.remove(key);
+       return;
+     }
+-    if (await _lookUp(key) != null || !ref.mounted || state.job != null) return;
++    final stored = await _lookUp(key);
++    if (stored != null) {
++      if (!stored.missed && stored.shown) {
++        unawaited(_persistEnhancedLrc(request.source, request.lyrics, stored));
++      }
++      return;
++    }
++    if (!ref.mounted || state.job != null) return;
+     await _time(request, language, asked: false);
+   }
+ 
+@@ -395,6 +411,9 @@
+         );
+         if (times != null) {
+           unawaited(ref.read(wordTimesStoreProvider).write(key, times));
++          if (!times.missed) {
++            unawaited(_persistEnhancedLrc(request.source, request.lyrics, times));
++          }
+         }
+         final next = _next;
+         _next = null;
+@@ -414,4 +433,32 @@
+     }
+     ref.read(songWordTimerProvider).cancel();
+   }
++
++  /// Updates the song's `.lrc` sidecar file directly with `<mm:ss.xx>` word
++  /// timestamps so future plays and other players read word-by-word lyrics
++  /// immediately without re-analyzing the audio.
++  Future<void> _persistEnhancedLrc(
++    String source,
++    ParsedLyrics original,
++    WordTimes times,
++  ) async {
++    if (times.missed || !times.shown) return;
++    const store = LyricsSidecarStore(extension: lrcExtension);
++    if (!store.canWrite(source)) return;
++    final key = wordTimesKey(original);
++    final token = '$source|$key';
++    if (!_lrcWritten.add(token)) return;
++    if (_lrcWritten.length > 500) _lrcWritten.remove(_lrcWritten.first);
++    try {
++      final timed = lyricsWithWordTimes(original, times);
++      if (!timed.wordSynced) return;
++      final content = buildEnhancedLrc(timed);
++      if (content.trim().isEmpty) return;
++      await store.write(source, content);
++      _log.i('Updated .lrc with word-by-word timing for $source');
++    } catch (error) {
++      _lrcWritten.remove(token);
++      _log.w('Could not update .lrc with word timing: ${error.runtimeType}');
++    }
++  }
+ }
+diff --git a/lib/services/lyrics_sidecar.dart b/lib/services/lyrics_sidecar.dart
+--- a/lib/services/lyrics_sidecar.dart
++++ b/lib/services/lyrics_sidecar.dart
+@@ -74,6 +74,29 @@
+             lrc.toLrc()
+       : _lrcOf(shown);
+   return '$_mlrcHeader\n$body\n';
++}
++
++/// Standard `.lrc` text with `<mm:ss.xx>` inline word timestamps when present,
++/// omitting `.mlrc`-only headers and supplement tags so any player can read it.
++String buildEnhancedLrc(ParsedLyrics lyrics) {
++  final lines = lyricsWithPlainLines(lyrics).lines;
++  final out = <String>[];
++  if (!lyrics.synced) {
++    for (final line in lines) {
++      out.add(line.text);
++    }
++    return out.isEmpty ? '' : '${out.join('\n')}\n';
++  }
++  for (final line in lines) {
++    final content = _lineContent(line);
++    if (line.isBackground) {
++      if (out.isNotEmpty) out.add('[bg:$content]');
++      continue;
++    }
++    final voice = line.voice == null ? '' : 'v${line.voice!.index + 1}: ';
++    out.add('[${formatLyricsTime(line.time)}]$voice$content');
++  }
++  return out.isEmpty ? '' : '${out.join('\n')}\n';
+ }
+ 
+ String _lrcOf(ParsedLyrics lyrics) {
+diff --git a/lib/services/word_timing/word_times.dart b/lib/services/word_timing/word_times.dart
+--- a/lib/services/word_timing/word_times.dart
++++ b/lib/services/word_timing/word_times.dart
+@@ -173,7 +173,7 @@
+ /// Keeps the word times of songs in one file of this device, apart from the
+ /// lyrics themselves. The songs played longest ago leave first.
+ class WordTimesStore {
+-  WordTimesStore({Future<Directory> Function()? root, this.maxSongs = 1000})
++  WordTimesStore({Future<Directory> Function()? root, this.maxSongs = 10000})
+     : _root = root ?? getApplicationSupportDirectory;
+ 
+   final Future<Directory> Function() _root;
+diff --git a/lib/widgets/library_track_selection_bar.dart b/lib/widgets/library_track_selection_bar.dart
+--- a/lib/widgets/library_track_selection_bar.dart
++++ b/lib/widgets/library_track_selection_bar.dart
+@@ -1,12 +1,14 @@
+ import 'package:material_ui/material_ui.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:mornye/controllers/batch_track_actions.dart';
++import 'package:mornye/controllers/batch_word_timing_actions.dart';
+ import 'package:mornye/controllers/local_track_batch_actions.dart';
+ import 'package:mornye/l10n/l10n.dart';
+ import 'package:mornye/models/library_database_models.dart';
+ import 'package:mornye/models/unified_library_item.dart';
+ import 'package:mornye/services/local_track_redownload_service.dart';
+ import 'package:mornye/theme/mornye_theme.dart';
++import 'package:mornye/utils/android_tv.dart';
+ import 'package:mornye/utils/desktop_platform.dart';
+ import 'package:mornye/widgets/desktop/context_menu.dart';
+ import 'package:mornye/widgets/desktop/library_track_menu.dart';
+@@ -322,6 +324,23 @@
+         ),
+       tagTool(ReEnrichTask.editDetails),
+       tagTool(ReEnrichTask.findLyrics),
++      if (playbackActions case LibrarySelectionPlaybackActions(:final items)
++          when !isAndroidTv)
++        SelectionActionButton(
++          icon: Icons.subtitles_outlined,
++          label: phone
++              ? 'Sincronizar .lrc palabra por palabra'
++              : 'Sincronizar .lrc ($selectedCount)',
++          onPressed: hasSelection
++              ? () => runBatchWordTiming(
++                  context,
++                  items,
++                  onExitSelectionMode: onClose,
++                )
++              : null,
++          colorScheme: colorScheme,
++          group: SelectionActionGroup.file,
++        ),
+       tagTool(ReEnrichTask.reEnrich),
+       SelectionActionButton(
+         id: SelectionActionId.convert,
+diff --git a/lib/widgets/player_look/look_title.dart b/lib/widgets/player_look/look_title.dart
+--- a/lib/widgets/player_look/look_title.dart
++++ b/lib/widgets/player_look/look_title.dart
+@@ -13,6 +13,7 @@
+ import 'package:mornye/widgets/player_look/look_controls.dart';
+ import 'package:mornye/widgets/player_look/look_playback.dart';
+ import 'package:mornye/widgets/player_look/look_words.dart';
++import 'package:mornye/widgets/player_lyrics.dart';
+ 
+ double lookArtistSize(double size) => (size * .5).clamp(13.0, 34.0);
+ 
+@@ -138,17 +139,32 @@
+       style: style,
+     );
+     if (!widget.lyric) return artist;
++    final textAlign = switch (widget.align) {
++      < .25 => TextAlign.left,
++      > .75 => TextAlign.right,
++      _ => TextAlign.center,
++    };
+     return LookLyricClock(
+-      builder: (context, lines, index, _) {
+-        final text = index < 0 || index >= lines.length
+-            ? ''
+-            : lines[index].text.trim();
++      builder: (context, lines, index, position) {
++        final line = index < 0 || index >= lines.length ? null : lines[index];
++        final text = line?.text.trim() ?? '';
+         return lookLyricFade(
+           context,
+           line: text.isEmpty ? 'artist' : index,
+           alignment: Alignment(widget.align * 2 - 1, 0),
+           child: text.isEmpty
+               ? artist
++              : line != null &&
++                    line.hasWordTiming &&
++                    LookStill.moves(context)
++              ? WordTimedLyricLine(
++                  line: line,
++                  initialPosition: position,
++                  seekPreview: playback.seekPreview,
++                  style: style.copyWith(color: scheme.primary),
++                  maxLines: 1,
++                  textAlign: textAlign,
++                )
+               : Text(
+                   text,
+                   maxLines: 1,
+diff --git a/lib/providers/app_backup_provider.dart b/lib/providers/app_backup_provider.dart
+--- a/lib/providers/app_backup_provider.dart
++++ b/lib/providers/app_backup_provider.dart
+@@ -7,6 +7,7 @@
+ import 'package:shared_preferences/shared_preferences.dart';
+ import 'package:mornye/models/home_pin.dart';
+ import 'package:mornye/models/look_kind.dart';
++import 'package:mornye/services/player_lyrics_translation_prefs.dart';
+ import 'package:mornye/providers/album_track_sort_provider.dart';
+ import 'package:mornye/providers/audiobook_provider.dart';
+ import 'package:mornye/providers/collection_track_sort_provider.dart';
+@@ -109,6 +110,7 @@
+     for (final key in [
+       if (settings) ...[
+         HomePinsNotifier.prefsKey,
++        PlayerLyricsTranslationPrefs.prefsKey,
+         DesktopBindings.prefsKey,
+         EqualizerController.storageKey,
+         EqualizerController.outputsStorageKey,
+@@ -204,6 +206,9 @@
+     ).applySynced(decodeSongLyricsOffsets(saved)),
+     kLyricsOutputOffsetsKey: (saved) =>
+         read(lyricsOutputOffsetsProvider.notifier).restoreFromBackup(saved),
++    PlayerLyricsTranslationPrefs.prefsKey: (saved) =>
++        read(playerTranslationBelowLyricsProvider.notifier)
++            .restoreFromBackup(saved),
+     SongTempoStore.backupKey: SongTempoStore.instance.restoreFromBackup,
+     SongGainStore.backupKey: SongGainStore.instance.restoreFromBackup,
+     SongBpmStore.backupKey: SongBpmStore.instance.restoreFromBackup,
+diff --git a/lib/screens/settings/lyrics_settings_page.dart b/lib/screens/settings/lyrics_settings_page.dart
+--- a/lib/screens/settings/lyrics_settings_page.dart
++++ b/lib/screens/settings/lyrics_settings_page.dart
+@@ -31,6 +31,7 @@
+ import 'package:mornye/widgets/settings_page_frame.dart';
+ import 'package:mornye/widgets/settings_reveal_group.dart';
+ import 'package:mornye/widgets/slider_hold.dart' show SliderHoldScope;
++import 'package:mornye/services/player_lyrics_translation_prefs.dart';
+ import 'package:mornye/widgets/slider_value_header.dart';
+ 
+ /// A part of the lyrics settings that Material shows by itself.
+@@ -163,6 +164,7 @@
+             _playerLineRow(),
+             _playerLineTranslationRow(),
+           ],
++          _playerTranslationBelowRow(),
+           _romanizeRow(),
+           _romanizedMainLineRow(),
+         ],
+@@ -251,6 +253,7 @@
+                 visible: settings.playerShowLyricSnippet,
+                 child: _playerLineTranslationRow(),
+               ),
++              _playerTranslationBelowRow(),
+             ],
+           ),
+         ),
+@@ -490,6 +493,18 @@
+     onChanged: notifier.setPlayerLyricSnippetTranslation,
+   );
+ 
++  Widget _playerTranslationBelowRow() => SettingsSwitchItem(
++    key: const ValueKey('player-translation-below-lyrics'),
++    icon: Icons.translate_rounded,
++    title: 'Traducción debajo de la letra en el reproductor',
++    subtitle:
++        'Muestra la traducción debajo de cada línea de la letra en la pantalla del reproductor',
++    value: ref.watch(playerTranslationBelowLyricsProvider),
++    onChanged: (value) => ref
++        .read(playerTranslationBelowLyricsProvider.notifier)
++        .setEnabled(value),
++  );
++
+   Widget _romanizeRow() => SettingsSwitchItem(
+     key: const ValueKey('lyrics-romanize'),
+     icon: Icons.record_voice_over_outlined,
+diff --git a/lib/widgets/player_look/look_words.dart b/lib/widgets/player_look/look_words.dart
+--- a/lib/widgets/player_look/look_words.dart
++++ b/lib/widgets/player_look/look_words.dart
+@@ -8,13 +8,17 @@
+ import 'package:mornye/providers/lyrics_output_offset_provider.dart';
+ import 'package:mornye/providers/lyrics_translation_provider.dart';
+ import 'package:mornye/providers/music_player_provider.dart';
++import 'package:mornye/providers/settings_provider.dart';
+ import 'package:mornye/providers/song_lyrics_offset_provider.dart';
++import 'package:mornye/providers/word_timing_provider.dart';
++import 'package:mornye/services/player_lyrics_translation_prefs.dart';
+ import 'package:mornye/theme/app_motion.dart';
+ import 'package:mornye/theme/app_theme.dart';
+ import 'package:mornye/theme/material_motion.dart';
+ import 'package:mornye/utils/look_text.dart';
+ import 'package:mornye/utils/lyrics_parser.dart';
+ import 'package:mornye/utils/lyrics_timeline.dart';
++import 'package:mornye/utils/text_direction.dart';
+ import 'package:mornye/widgets/motion/step_swap.dart';
+ import 'package:mornye/widgets/player_look/look_playback.dart';
+ import 'package:mornye/widgets/player_lyrics.dart';
+@@ -230,12 +234,14 @@
+     }
+     final output = ref.watch(lyricsOutputOffsetMsProvider);
+     final songs = ref.watch(songLyricsOffsetsProvider);
++    ref.watch(settingsProvider.select((settings) => settings.lyricsTimeWords));
+     ref.watch(lyricsTranslationProvider.select((state) => state.results));
+     final translation = ref.read(lyricsTranslationProvider.notifier);
+     final metadata = LookPlayback.of(context).metadata;
+     return ListenableBuilder(
+       listenable: metadata,
+       builder: (context, _) {
++        if (_live) ref.read(wordTimingProvider.notifier).seen(metadata);
+         final offset =
+             output +
+             (songs[songLyricsOffsetKeyOf(metadata.item)]?.offsetMs ?? 0);
+@@ -259,7 +265,7 @@
+ }
+ 
+ /// The line being sung, as large as it fits, in place of the cover.
+-class LookWords extends StatelessWidget {
++class LookWords extends ConsumerWidget {
+   const LookWords({super.key, required this.middle, required this.title});
+ 
+   final bool middle;
+@@ -291,85 +297,127 @@
+   }
+ 
+   @override
+-  Widget build(BuildContext context) => LayoutBuilder(
+-    builder: (context, constraints) {
+-      final box = constraints.biggest;
+-      final motion = AppMotion.spatial(
+-        context,
+-        const AppMotionSpec(Duration(milliseconds: 420), Curves.easeOutCubic),
+-      );
+-      final playback = LookPlayback.of(context);
+-      final color = Theme.of(context).colorScheme.onSurface;
+-      return LookLyricClock(
+-        builder: (context, lines, index, position) {
+-          final line = lines.isEmpty ? null : lines[math.max(0, index)];
+-          final text = line?.text.trim() ?? '';
+-          final style = _style(context, text, box);
+-          final Widget child;
+-          if (line == null || text.isEmpty) {
+-            child = Row(
+-              mainAxisAlignment: middle
+-                  ? MainAxisAlignment.center
+-                  : MainAxisAlignment.start,
+-              children: [
+-                for (var i = 0; i < 3; i++)
+-                  Padding(
+-                    padding: EdgeInsetsDirectional.only(end: box.width * .05),
+-                    child: DecoratedBox(
+-                      decoration: ShapeDecoration(
+-                        color: color,
+-                        shape: const CircleBorder(),
++  Widget build(BuildContext context, WidgetRef ref) {
++    final showTranslation = ref.watch(playerTranslationBelowLyricsProvider);
++    return LayoutBuilder(
++      builder: (context, constraints) {
++        final box = constraints.biggest;
++        final motion = AppMotion.spatial(
++          context,
++          const AppMotionSpec(Duration(milliseconds: 420), Curves.easeOutCubic),
++        );
++        final playback = LookPlayback.of(context);
++        final color = Theme.of(context).colorScheme.onSurface;
++        return LookLyricClock(
++          builder: (context, lines, index, position) {
++            final line = lines.isEmpty ? null : lines[math.max(0, index)];
++            final text = line?.text.trim() ?? '';
++            final translated =
++                showTranslation && line != null && text.isNotEmpty
++                ? (line.translation?.trim() ?? '')
++                : '';
++            final fitBox = translated.isEmpty
++                ? box
++                : Size(box.width, box.height * .76);
++            final style = _style(context, text, fitBox);
++            final Widget primary;
++            if (line == null || text.isEmpty) {
++              primary = Row(
++                mainAxisAlignment: middle
++                    ? MainAxisAlignment.center
++                    : MainAxisAlignment.start,
++                children: [
++                  for (var i = 0; i < 3; i++)
++                    Padding(
++                      padding: EdgeInsetsDirectional.only(end: box.width * .05),
++                      child: DecoratedBox(
++                        decoration: ShapeDecoration(
++                          color: color,
++                          shape: const CircleBorder(),
++                        ),
++                        child: SizedBox.square(dimension: box.width * .072),
+                       ),
+-                      child: SizedBox.square(dimension: box.width * .072),
+                     ),
+-                  ),
+-              ],
+-            );
+-          } else if (line.hasWordTiming && index >= 0) {
+-            child = WordTimedLyricLine(
+-              line: line,
+-              initialPosition: position,
+-              seekPreview: playback.seekPreview,
+-              style: style,
+-              textAlign: middle ? TextAlign.center : TextAlign.start,
+-            );
+-          } else {
+-            child = Text(
+-              text,
+-              textScaler: TextScaler.noScaling,
+-              textAlign: middle ? TextAlign.center : TextAlign.start,
+-              style: style,
+-            );
+-          }
+-          return ClipRect(
+-            child: StepSwap.passing(
+-              value: (playback.item?.id, math.max(0, index)),
+-              step: 1,
+-              axis: Axis.vertical,
+-              distance: box.height * .35,
+-              motion: motion,
+-              fade: 1.9,
+-              moving:
+-                  LookStill.moves(context) &&
+-                  playback.seekPreview.value == null,
+-              child: MediaQuery.withNoTextScaling(
+-                child: SizedBox(
+-                  width: box.width,
+-                  height: box.height,
+-                  child: Align(
+-                    alignment: middle
+-                        ? Alignment.center
+-                        : AlignmentDirectional.centerStart,
+-                    child: child,
++                ],
++              );
++            } else if (line.hasWordTiming && index >= 0) {
++              primary = WordTimedLyricLine(
++                line: line,
++                initialPosition: position,
++                seekPreview: playback.seekPreview,
++                style: style,
++                textAlign: middle ? TextAlign.center : TextAlign.start,
++              );
++            } else {
++              primary = Text(
++                text,
++                textScaler: TextScaler.noScaling,
++                textAlign: middle ? TextAlign.center : TextAlign.start,
++                style: style,
++              );
++            }
++            final Widget child = translated.isEmpty
++                ? primary
++                : Column(
++                    mainAxisSize: MainAxisSize.min,
++                    crossAxisAlignment: middle
++                        ? CrossAxisAlignment.center
++                        : CrossAxisAlignment.start,
++                    children: [
++                      primary,
++                      SizedBox(height: math.max(6.0, box.height * .03)),
++                      Text(
++                        translated,
++                        textScaler: TextScaler.noScaling,
++                        maxLines: 2,
++                        overflow: TextOverflow.ellipsis,
++                        textDirection:
++                            strongTextDirection(translated) ??
++                            Directionality.of(context),
++                        textAlign: middle ? TextAlign.center : TextAlign.start,
++                        style:
++                            (Theme.of(context).textTheme.bodyLarge ??
++                                    const TextStyle())
++                                .copyWith(
++                                  fontSize: ((style.fontSize ?? 24) * .45)
++                                      .clamp(13.0, 24.0),
++                                  height: 1.28,
++                                  fontWeight: FontWeight.w500,
++                                  color: color.withValues(alpha: 0.72),
++                                ),
++                      ),
++                    ],
++                  );
++            return ClipRect(
++              child: StepSwap.passing(
++                value: (playback.item?.id, math.max(0, index)),
++                step: 1,
++                axis: Axis.vertical,
++                distance: box.height * .35,
++                motion: motion,
++                fade: 1.9,
++                moving:
++                    LookStill.moves(context) &&
++                    playback.seekPreview.value == null,
++                child: MediaQuery.withNoTextScaling(
++                  child: SizedBox(
++                    width: box.width,
++                    height: box.height,
++                    child: Align(
++                      alignment: middle
++                          ? Alignment.center
++                          : AlignmentDirectional.centerStart,
++                      child: child,
++                    ),
+                   ),
+                 ),
+               ),
+-            ),
+-          );
+-        },
+-      );
+-    },
+-  );
++            );
++          },
++        );
++      },
++    );
++  }
+ }
+ 
+ /// Short lyrics fade in place during playback and track a seek directly.
+@@ -399,7 +447,7 @@
+ 
+ /// The song's lyrics in a box: one line where it is low, and otherwise the
+ /// lines around the one being sung.
+-class LookLyricBox extends StatelessWidget {
++class LookLyricBox extends ConsumerWidget {
+   const LookLyricBox({
+     super.key,
+     required this.size,
+@@ -419,43 +467,109 @@
+   static const _low = 74.0;
+ 
+   @override
+-  Widget build(BuildContext context) => LookTextScale(
+-    child: LookLyricClock(
+-      builder: (context, lines, index, position) =>
+-          size.height < _low || lines.isEmpty
+-          ? _single(context, lines, index)
+-          : _LyricLines(
+-              size: size,
+-              lines: lines,
+-              index: index,
+-              large: large,
+-              moves:
+-                  LookStill.moves(context) &&
+-                  !MaterialMotionScope.reduced(context),
+-            ),
+-    ),
+-  );
+-
+-  Widget _single(BuildContext context, List<LyricLine> lines, int index) {
+-    final text = lines.isEmpty
+-        ? sample ?? ''
+-        : index < 0 || index >= lines.length
+-        ? ''
+-        : lines[index].text.trim();
++  Widget build(BuildContext context, WidgetRef ref) {
++    final showTranslation = ref.watch(playerTranslationBelowLyricsProvider);
++    return LookTextScale(
++      child: LookLyricClock(
++        builder: (context, lines, index, position) =>
++            size.height < _low || lines.isEmpty
++            ? _single(
++                context,
++                lines,
++                index,
++                position,
++                showTranslation: showTranslation,
++              )
++            : _LyricLines(
++                size: size,
++                lines: lines,
++                index: index,
++                position: position,
++                large: large,
++                moves:
++                    LookStill.moves(context) &&
++                    !MaterialMotionScope.reduced(context),
++                showTranslation: showTranslation,
++              ),
++      ),
++    );
++  }
++
++  Widget _single(
++    BuildContext context,
++    List<LyricLine> lines,
++    int index,
++    Duration position, {
++    required bool showTranslation,
++  }) {
++    final playback = LookPlayback.of(context);
++    final line = lines.isEmpty || index < 0 || index >= lines.length
++        ? null
++        : lines[index];
++    final text = lines.isEmpty ? sample ?? '' : line?.text.trim() ?? '';
++    final translated = showTranslation && line != null && text.isNotEmpty
++        ? (line.translation?.trim() ?? '')
++        : '';
++    final dual = translated.isNotEmpty && size.height >= 40;
++    final style = Theme.of(context).textTheme.titleMedium!.copyWith(
++      fontSize: dual
++          ? (size.height * .32).clamp(13.0, 18.0)
++          : (size.height * .45).clamp(15, 22),
++      height: dual ? 1.2 : 1.3,
++      fontWeight: FontWeight.w600,
++      color: Theme.of(context).colorScheme.primary,
++    );
++    final Widget primary =
++        line != null &&
++            line.hasWordTiming &&
++            text.isNotEmpty &&
++            LookStill.moves(context)
++        ? WordTimedLyricLine(
++            line: line,
++            initialPosition: position,
++            seekPreview: playback.seekPreview,
++            style: style,
++            maxLines: 1,
++          )
++        : Text(
++            text,
++            maxLines: 1,
++            overflow: TextOverflow.ellipsis,
++            style: style,
++          );
+     return lookLyricFade(
+       context,
+-      line: (index, text),
+-      child: Text(
+-        text,
+-        maxLines: 1,
+-        overflow: TextOverflow.ellipsis,
+-        style: Theme.of(context).textTheme.titleMedium!.copyWith(
+-          fontSize: (size.height * .45).clamp(15, 22),
+-          height: 1.3,
+-          fontWeight: FontWeight.w600,
+-          color: Theme.of(context).colorScheme.primary,
+-        ),
+-      ),
++      line: (index, text, dual ? translated : ''),
++      child: !dual
++          ? primary
++          : Column(
++              mainAxisSize: MainAxisSize.min,
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                primary,
++                const SizedBox(height: 2),
++                Text(
++                  translated,
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                  textDirection:
++                      strongTextDirection(translated) ??
++                      Directionality.of(context),
++                  style:
++                      (Theme.of(context).textTheme.bodyMedium ??
++                              const TextStyle())
++                          .copyWith(
++                            fontSize: (size.height * .24).clamp(11.0, 14.0),
++                            height: 1.2,
++                            fontWeight: FontWeight.w500,
++                            color: Theme.of(context)
++                                .colorScheme
++                                .onSurfaceVariant
++                                .withValues(alpha: 0.85),
++                          ),
++                ),
++              ],
++            ),
+     );
+   }
+ }
+@@ -465,15 +579,19 @@
+     required this.size,
+     required this.lines,
+     required this.index,
++    required this.position,
+     required this.large,
+     required this.moves,
++    required this.showTranslation,
+   });
+ 
+   final Size size;
+   final List<LyricLine> lines;
+   final int index;
++  final Duration position;
+   final bool large;
+   final bool moves;
++  final bool showTranslation;
+ 
+   @override
+   State<_LyricLines> createState() => _LyricLinesState();
+@@ -504,7 +622,8 @@
+         !settle &&
+         old.index == widget.index &&
+         old.size == widget.size &&
+-        old.large == widget.large) {
++        old.large == widget.large &&
++        old.showTranslation == widget.showTranslation) {
+       return;
+     }
+     _keys.removeWhere((_, key) => key.currentContext == null);
+@@ -583,11 +702,47 @@
+       context,
+       const AppMotionSpec(Duration(milliseconds: 260), Curves.easeOut),
+     );
++    final translationStyle =
++        (Theme.of(context).textTheme.bodyMedium ?? const TextStyle()).copyWith(
++          fontSize: (fontSize * .68).clamp(11.0, 26.0),
++          height: 1.32,
++          fontWeight: FontWeight.w500,
++          color: scheme.onSurface.withValues(alpha: 0.72),
++        );
+     Widget row(int i) {
+       final line = widget.lines[i];
+       final text = line.text.trim();
++      final translated = widget.showTranslation && text.isNotEmpty
++          ? (line.translation?.trim() ?? '')
++          : '';
++      final active = i == widget.index;
+       final opacity = i == _index ? 1.0 : .44;
+-      final label = Text(text.isEmpty ? '•••' : text, style: style);
++      final Widget primary =
++          active && line.hasWordTiming && text.isNotEmpty && widget.moves
++          ? WordTimedLyricLine(
++              line: line,
++              initialPosition: widget.position,
++              seekPreview: playback.seekPreview,
++              style: style,
++            )
++          : Text(text.isEmpty ? '•••' : text, style: style);
++      final Widget label = translated.isEmpty
++          ? primary
++          : Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              mainAxisSize: MainAxisSize.min,
++              children: [
++                primary,
++                SizedBox(height: math.max(2.0, fontSize * .16)),
++                Text(
++                  translated,
++                  textDirection:
++                      strongTextDirection(translated) ??
++                      Directionality.of(context),
++                  style: translationStyle,
++                ),
++              ],
++            );
+       return IndexedSemantics(
+         index: i,
+         child: GestureDetector(
+diff --git a/lib/widgets/player_lyric_preview.dart b/lib/widgets/player_lyric_preview.dart
+--- a/lib/widgets/player_lyric_preview.dart
++++ b/lib/widgets/player_lyric_preview.dart
+@@ -14,6 +14,7 @@
+ import 'package:mornye/providers/settings_provider.dart';
+ import 'package:mornye/providers/song_lyrics_offset_provider.dart';
+ import 'package:mornye/providers/word_timing_provider.dart';
++import 'package:mornye/services/player_lyrics_translation_prefs.dart';
+ import 'package:mornye/theme/app_motion.dart';
+ import 'package:mornye/theme/mornye_theme.dart';
+ import 'package:mornye/utils/lyrics_parser.dart';
+@@ -232,6 +233,7 @@
+         (settings) => settings.playerLyricSnippetTranslation,
+       ),
+     );
++    final showBelow = ref.watch(playerTranslationBelowLyricsProvider);
+     final outputOffsetMs = ref.watch(lyricsOutputOffsetMsProvider);
+     // The song is only known inside the builder below, which follows the
+     // metadata; a change of any song's offset is rare.
+@@ -326,6 +328,7 @@
+           nextStart: index + 1 < lines.length ? lines[index + 1].time : null,
+           position: position,
+           showTranslation: showTranslation,
++          showBelow: showBelow,
+           advancing: advancing,
+           speed: speed,
+         );
+@@ -351,6 +354,7 @@
+     Duration? nextStart,
+     Duration position = Duration.zero,
+     bool showTranslation = false,
++    bool showBelow = false,
+     bool advancing = false,
+     double speed = 1,
+     bool blank = false,
+@@ -379,9 +383,11 @@
+       fontFeatures: lyricFontFeatures,
+     );
+     final translated = line?.translation?.trim() ?? '';
++    final showDual = !blank && showBelow && line != null && translated.isNotEmpty;
+     // A shown translation is the line, with its own word timing if it has
+     // some, so it sweeps as it does in the full lyrics.
+-    final shown = line == null || !showTranslation || translated.isEmpty
++    final shown =
++        line == null || showDual || !showTranslation || translated.isEmpty
+         ? line
+         : LyricLine(
+             time: line.time,
+@@ -391,12 +397,17 @@
+           );
+     final text = shown?.text.trim() ?? '';
+ 
+-    final Widget child;
++    final Widget primaryChild;
+     if (blank) {
+       // An empty line is as tall as a written one.
+-      child = Text('', key: const ValueKey('blank'), maxLines: 1, style: style);
++      primaryChild = Text(
++        '',
++        key: const ValueKey('blank'),
++        maxLines: 1,
++        style: style,
++      );
+     } else if (shown == null) {
+-      child = Text(
++      primaryChild = Text(
+         _placeholder,
+         key: const ValueKey(_placeholder),
+         maxLines: 1,
+@@ -407,7 +418,7 @@
+       );
+     } else if (shown.hasWordTiming) {
+       // A long line slides to keep the sung words in view.
+-      child = RepaintBoundary(
++      primaryChild = RepaintBoundary(
+         key: ValueKey('word-${shown.time.inMilliseconds}-$text'),
+         child: Directionality(
+           textDirection:
+@@ -437,7 +448,7 @@
+     } else {
+       // The line reads, and a long one slides, in its own direction: a
+       // right-to-left line starts at its right edge and moves rightwards.
+-      child = RepaintBoundary(
++      primaryChild = RepaintBoundary(
+         key: ValueKey('line-${shown.time.inMilliseconds}-$text'),
+         child: Directionality(
+           textDirection:
+@@ -462,6 +473,33 @@
+         ),
+       );
+     }
++
++    final Widget child = !showDual
++        ? primaryChild
++        : Column(
++            key: ValueKey(
++              'dual-${shown!.time.inMilliseconds}-$text-$translated',
++            ),
++            mainAxisSize: MainAxisSize.min,
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              primaryChild,
++              const SizedBox(height: 2),
++              Text(
++                translated,
++                maxLines: 1,
++                overflow: TextOverflow.ellipsis,
++                textDirection:
++                    strongTextDirection(translated) ??
++                    Directionality.of(context),
++                style: style.copyWith(
++                  fontSize: ((style.fontSize ?? 16) * .84).clamp(12.0, 15.0),
++                  fontWeight: FontWeight.w400,
++                  color: textColor.withValues(alpha: 0.72),
++                ),
++              ),
++            ],
++          );
+ 
+     final onTap = blank ? null : widget.onTap;
+     final shownKey = child.key;
+diff --git a/lib/services/player_lyrics_translation_prefs.dart b/lib/services/player_lyrics_translation_prefs.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/services/player_lyrics_translation_prefs.dart
+@@ -0,0 +1,61 @@
++import 'dart:async';
++
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++/// Stores whether the translation appears directly underneath each lyric line
++/// on the player screen (Material Player Looks and the classic lyric preview).
++class PlayerLyricsTranslationPrefs {
++  PlayerLyricsTranslationPrefs._();
++
++  static const prefsKey = 'player_show_translation_below_lyrics';
++
++  static bool decode(String? raw) => raw != 'false';
++
++  static String encode(bool value) => value ? 'true' : 'false';
++
++  static Future<bool> load() async {
++    final prefs = await SharedPreferences.getInstance();
++    return decode(prefs.getString(prefsKey));
++  }
++
++  static Future<void> save(bool value) async {
++    final prefs = await SharedPreferences.getInstance();
++    await prefs.setString(prefsKey, encode(value));
++  }
++}
++
++class PlayerTranslationBelowLyricsNotifier extends Notifier<bool> {
++  bool _loaded = false;
++
++  @override
++  bool build() {
++    if (!_loaded) {
++      _loaded = true;
++      unawaited(_hydrate());
++    }
++    return true;
++  }
++
++  Future<void> _hydrate() async {
++    final saved = await PlayerLyricsTranslationPrefs.load();
++    if (!ref.mounted) return;
++    if (state != saved) state = saved;
++  }
++
++  Future<void> setEnabled(bool enabled) async {
++    state = enabled;
++    await PlayerLyricsTranslationPrefs.save(enabled);
++  }
++
++  Future<void> restoreFromBackup(String saved) async {
++    final parsed = PlayerLyricsTranslationPrefs.decode(saved);
++    state = parsed;
++    await PlayerLyricsTranslationPrefs.save(parsed);
++  }
++}
++
++final playerTranslationBelowLyricsProvider =
++    NotifierProvider<PlayerTranslationBelowLyricsNotifier, bool>(
++      PlayerTranslationBelowLyricsNotifier.new,
++    );
