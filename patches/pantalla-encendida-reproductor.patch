@@ -1,0 +1,311 @@
+diff --git a/lib/providers/app_backup_provider.dart b/lib/providers/app_backup_provider.dart
+--- a/lib/providers/app_backup_provider.dart
++++ b/lib/providers/app_backup_provider.dart
+@@ -16,6 +16,7 @@
+ import 'package:mornye/providers/library_collections_provider.dart';
+ import 'package:mornye/providers/lyrics_output_offset_provider.dart';
+ import 'package:mornye/providers/player_look_provider.dart';
++import 'package:mornye/services/player_screen_awake_prefs.dart';
+ import 'package:mornye/providers/playlist_order_provider.dart';
+ import 'package:mornye/providers/podcast_episode_sort_provider.dart';
+ import 'package:mornye/providers/podcast_provider.dart';
+@@ -116,6 +117,7 @@
+         kSongLyricsOffsetsKey,
+         kLyricsOutputOffsetsKey,
+         for (final kind in LookKind.values) kind.prefsKey,
++        PlayerScreenAwakePrefs.prefsKey,
+       ],
+       if (collections) ...[
+         AlbumTrackChoices.prefsKey,
+@@ -212,6 +214,8 @@
+     for (final kind in LookKind.values)
+       kind.prefsKey: (saved) =>
+           read(looksProviderOf(kind).notifier).restoreFromBackup(saved),
++    PlayerScreenAwakePrefs.prefsKey: (saved) =>
++        read(playerKeepScreenOnProvider.notifier).restoreFromBackup(saved),
+   };
+   for (final MapEntry(:key, value: apply) in ownFormats.entries) {
+     if (bundle.choices[key] case final String saved) await apply(saved);
+diff --git a/lib/screens/now_playing_screen.dart b/lib/screens/now_playing_screen.dart
+--- a/lib/screens/now_playing_screen.dart
++++ b/lib/screens/now_playing_screen.dart
+@@ -631,6 +631,7 @@
+     );
+     return LyricsScreenAwake(
+       visible: _currentPage == 1 && mediaItem != null,
++      playerVisible: !_isPicture && mediaItem != null,
+       child: mornye
+           ? player(context)
+           // Material takes the track's artwork scheme. The providers it needs
+@@ -877,6 +878,7 @@
+               final queue = !phone && panel == DesktopInspectorPanel.upNext;
+               return LyricsScreenAwake(
+                 visible: lyrics,
++                playerVisible: true,
+                 child: _lookHost(
+                   context,
+                   mediaItem,
+diff --git a/lib/screens/settings/lyrics_settings_page.dart b/lib/screens/settings/lyrics_settings_page.dart
+--- a/lib/screens/settings/lyrics_settings_page.dart
++++ b/lib/screens/settings/lyrics_settings_page.dart
+@@ -14,6 +14,7 @@
+ import 'package:mornye/screens/settings/lyrics_provider_priority_page.dart';
+ import 'package:mornye/screens/settings/word_timing_settings_page.dart';
+ import 'package:mornye/services/lyrics_ai_client.dart';
++import 'package:mornye/services/player_screen_awake_prefs.dart';
+ import 'package:mornye/widgets/settings_choice_item.dart';
+ import 'package:mornye/widgets/settings_group.dart';
+ import 'package:mornye/widgets/app_sliver_header.dart';
+@@ -150,6 +151,7 @@
+           _timingRow(),
+           if (!isAndroidTv) _wordTimingRow(),
+           _keepScreenOnRow(),
++          _keepScreenOnPlayerRow(),
+           if (android || ios) ...[
+             _lockScreenRow(),
+             _lockScreenPreference(context, ref, settings),
+@@ -233,6 +235,7 @@
+           children: [
+             _sizeRow(),
+             _keepScreenOnRow(),
++            _keepScreenOnPlayerRow(),
+             _timingRow(),
+             _wordTimingRow(),
+           ],
+@@ -405,6 +408,16 @@
+     onChanged: notifier.setKeepScreenOnLyrics,
+   );
+ 
++  Widget _keepScreenOnPlayerRow() => SettingsSwitchItem(
++    icon: Icons.screen_lock_portrait_outlined,
++    title: 'Mantener pantalla encendida en el reproductor',
++    subtitle:
++        'Evita que la pantalla se apague mientras una canción se reproduce con el reproductor abierto',
++    value: ref.watch(playerKeepScreenOnProvider),
++    onChanged: (value) =>
++        ref.read(playerKeepScreenOnProvider.notifier).setEnabled(value),
++  );
++
+   Widget _lockScreenRow() => SettingsSwitchItem(
+     icon: Icons.screen_lock_portrait_outlined,
+     title: context.l10n.lyricsLockScreen,
+diff --git a/lib/screens/settings/playback_settings_page.dart b/lib/screens/settings/playback_settings_page.dart
+--- a/lib/screens/settings/playback_settings_page.dart
++++ b/lib/screens/settings/playback_settings_page.dart
+@@ -23,6 +23,7 @@
+ import 'package:mornye/providers/song_mixer_provider.dart';
+ import 'package:mornye/providers/usb_output_provider.dart';
+ import 'package:mornye/services/alsa_output_devices.dart';
++import 'package:mornye/services/player_screen_awake_prefs.dart';
+ import 'package:mornye/services/audio_route_info.dart';
+ import 'package:mornye/services/autoplay_ranker.dart';
+ import 'package:mornye/services/music_playback_deck.dart';
+@@ -142,6 +143,7 @@
+         l10n.landscapeLyricsArtwork: playerScreen,
+         l10n.autoHideLyricsControls: playerScreen,
+         l10n.compactPlayer: playerScreen,
++        'Mantener pantalla encendida en el reproductor': playerScreen,
+         l10n.motionArtwork: playerScreen,
+         l10n.motionArtworkFullScreen: playerScreen,
+         l10n.trackArtworkFolder: playerScreen,
+@@ -584,6 +586,7 @@
+             _landscapeLyricsRow(),
+             _autoHideLyricsRow(),
+             _compactPlayerRow(),
++            _keepScreenOnPlayerRow(),
+           ],
+         ],
+       ),
+@@ -904,6 +907,7 @@
+               _landscapeLyricsRow(),
+               _autoHideLyricsRow(),
+               _compactPlayerRow(),
++              _keepScreenOnPlayerRow(),
+             ],
+           ],
+         ),
+@@ -1560,6 +1564,16 @@
+     enabled: !context.isMornye,
+     onChanged: (value) =>
+         ref.read(settingsProvider.notifier).setCompactPlayer(value),
++  );
++
++  Widget _keepScreenOnPlayerRow() => SettingsSwitchItem(
++    icon: Icons.light_mode_outlined,
++    title: 'Mantener pantalla encendida en el reproductor',
++    subtitle:
++        'Evita que la pantalla se apague mientras una canción se reproduce con el reproductor abierto',
++    value: ref.watch(playerKeepScreenOnProvider),
++    onChanged: (value) =>
++        ref.read(playerKeepScreenOnProvider.notifier).setEnabled(value),
+     showDivider: false,
+   );
+ 
+diff --git a/lib/widgets/lyrics_screen_awake.dart b/lib/widgets/lyrics_screen_awake.dart
+--- a/lib/widgets/lyrics_screen_awake.dart
++++ b/lib/widgets/lyrics_screen_awake.dart
+@@ -2,7 +2,9 @@
+ 
+ import 'package:material_ui/material_ui.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:mornye/providers/music_player_provider.dart';
+ import 'package:mornye/providers/settings_provider.dart';
++import 'package:mornye/services/player_screen_awake_prefs.dart';
+ import 'package:mornye/services/platform_bridge.dart';
+ import 'package:mornye/utils/logger.dart';
+ 
+@@ -12,11 +14,13 @@
+ class LyricsScreenAwake extends ConsumerStatefulWidget {
+   const LyricsScreenAwake({
+     required this.visible,
++    this.playerVisible = false,
+     required this.child,
+     super.key,
+   });
+ 
+   final bool visible;
++  final bool playerVisible;
+   final Widget child;
+ 
+   @override
+@@ -25,8 +29,10 @@
+ 
+ class _LyricsScreenAwakeState extends ConsumerState<LyricsScreenAwake>
+     with WidgetsBindingObserver {
++  static final Set<_LyricsScreenAwakeState> _holders = {};
++  static bool _platformAwake = false;
++
+   bool _wanted = false;
+-  bool _requested = false;
+ 
+   @override
+   void initState() {
+@@ -36,12 +42,18 @@
+ 
+   void _update({bool force = false}) {
+     final lifecycle = WidgetsBinding.instance.lifecycleState;
+-    final enabled =
++    final active =
+         _wanted &&
+         (lifecycle == null || lifecycle == AppLifecycleState.resumed);
+-    if (!force && enabled == _requested) return;
+-    _requested = enabled;
+-    unawaited(_setAwake(enabled));
++    if (active) {
++      _holders.add(this);
++    } else {
++      _holders.remove(this);
++    }
++    final desired = _holders.isNotEmpty;
++    if (!force && desired == _platformAwake) return;
++    _platformAwake = desired;
++    unawaited(_setAwake(desired));
+   }
+ 
+   Future<void> _setAwake(bool enabled) async {
+@@ -60,11 +72,23 @@
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final enabled = ref.watch(
+-      settingsProvider.select((settings) => settings.keepScreenOnLyrics),
+-    );
++    final keepForLyrics =
++        widget.visible &&
++        ref.watch(
++          settingsProvider.select((settings) => settings.keepScreenOnLyrics),
++        );
++    final keepPlayerEnabled =
++        widget.playerVisible && ref.watch(playerKeepScreenOnProvider);
++    final isPlaying = keepPlayerEnabled
++        ? ref.watch(
++            playbackStateProvider.select(
++              (state) => state.value?.playing == true,
++            ),
++          )
++        : false;
+     _wanted =
+-        widget.visible && enabled && (ModalRoute.isCurrentOf(context) ?? true);
++        (keepForLyrics || (keepPlayerEnabled && isPlaying)) &&
++        (ModalRoute.isCurrentOf(context) ?? true);
+     _update();
+     return widget.child;
+   }
+@@ -72,7 +96,10 @@
+   @override
+   void dispose() {
+     WidgetsBinding.instance.removeObserver(this);
+-    if (_requested) unawaited(_setAwake(false));
++    if (_holders.remove(this) && _holders.isEmpty && _platformAwake) {
++      _platformAwake = false;
++      unawaited(_setAwake(false));
++    }
+     super.dispose();
+   }
+ }
+diff --git a/lib/services/player_screen_awake_prefs.dart b/lib/services/player_screen_awake_prefs.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/services/player_screen_awake_prefs.dart
+@@ -0,0 +1,61 @@
++import 'dart:async';
++
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++/// Stores whether the screen stays awake while playback is active and the
++/// player screen is visible.
++class PlayerScreenAwakePrefs {
++  PlayerScreenAwakePrefs._();
++
++  static const prefsKey = 'player_keep_screen_on_playing';
++
++  static bool decode(String? raw) => raw == 'true';
++
++  static String encode(bool value) => value ? 'true' : 'false';
++
++  static Future<bool> load() async {
++    final prefs = await SharedPreferences.getInstance();
++    return decode(prefs.getString(prefsKey));
++  }
++
++  static Future<void> save(bool value) async {
++    final prefs = await SharedPreferences.getInstance();
++    await prefs.setString(prefsKey, encode(value));
++  }
++}
++
++class PlayerKeepScreenOnNotifier extends Notifier<bool> {
++  bool _loaded = false;
++
++  @override
++  bool build() {
++    if (!_loaded) {
++      _loaded = true;
++      unawaited(_hydrate());
++    }
++    return false;
++  }
++
++  Future<void> _hydrate() async {
++    final saved = await PlayerScreenAwakePrefs.load();
++    if (!ref.mounted) return;
++    if (state != saved) state = saved;
++  }
++
++  Future<void> setEnabled(bool enabled) async {
++    state = enabled;
++    await PlayerScreenAwakePrefs.save(enabled);
++  }
++
++  Future<void> restoreFromBackup(String saved) async {
++    final parsed = PlayerScreenAwakePrefs.decode(saved);
++    state = parsed;
++    await PlayerScreenAwakePrefs.save(parsed);
++  }
++}
++
++final playerKeepScreenOnProvider =
++    NotifierProvider<PlayerKeepScreenOnNotifier, bool>(
++      PlayerKeepScreenOnNotifier.new,
++    );
