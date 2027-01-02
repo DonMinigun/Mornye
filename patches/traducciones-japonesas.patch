@@ -80,11 +80,12 @@ diff --git a/lib/controllers/batch_japanese_translation_actions.dart b/lib/contr
 new file mode 100644
 --- /dev/null
 +++ b/lib/controllers/batch_japanese_translation_actions.dart
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,538 @@
 +import 'dart:async';
 +
 +import 'package:material_ui/material_ui.dart';
 +import 'package:mornye/models/unified_library_item.dart';
++import 'package:mornye/services/japanese_lyrics_translator.dart';
 +import 'package:mornye/services/lyrics_language_guess.dart';
 +import 'package:mornye/services/lyrics_sidecar.dart';
 +import 'package:mornye/services/lyrics_translation.dart';
@@ -109,7 +110,7 @@ new file mode 100644
 +  'betterlyrics',
 +];
 +
-+const _providerTimeout = Duration(seconds: 35);
++const _providerTimeout = Duration(seconds: 30);
 +
 +final _kanaPattern = RegExp(r'[\u3040-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]');
 +final _spanishCharPattern = RegExp(r'[áéíóúüñ¡¿]', caseSensitive: false);
@@ -123,8 +124,8 @@ new file mode 100644
 +  ];
 +  if (texts.isEmpty) return false;
 +  if (guessLyricsLanguage(texts) == 'ja') return true;
-+  // Mixed Japanese/English songs often contain fewer than 85% kana+kanji,
-+  // so 3 or more Hiragana/Katakana characters still reliably mark Japanese.
++  // Mixed Japanese/English songs often have <85% kana+kanji, so 3+ kana
++  // characters still reliably identify Japanese lyrics.
 +  return _kanaCount(texts.join('\n')) >= 3;
 +}
 +
@@ -192,10 +193,9 @@ new file mode 100644
 +      lines.add(
 +        line.withTranslation(
 +          nearest.translation!.trim(),
-+          romanization:
-+              (line.romanization?.trim().isNotEmpty ?? false)
-+                  ? line.romanization
-+                  : nearest.romanization?.trim(),
++          romanization: (line.romanization?.trim().isNotEmpty ?? false)
++              ? line.romanization
++              : nearest.romanization?.trim(),
 +        ),
 +      );
 +    } else {
@@ -285,16 +285,17 @@ new file mode 100644
 +        preferred.add(provider);
 +      }
 +    }
-+    return preferred.isNotEmpty ? preferred : enabled;
++    return preferred;
 +  } catch (e) {
 +    _log.w('Could not read enabled lyrics providers: $e');
 +    return const [];
 +  }
 +}
 +
-+/// Requests translations for Japanese songs from the built-in enabled lyrics
-+/// providers (preferring Spanish with English fallback) and saves them in each
-+/// song's `.mlrc` sidecar without overwriting `.lrc` word-by-word files.
++/// Translates Japanese songs to Spanish by checking built-in lyrics services
++/// first, then using a free keyless translator corroborated against human
++/// translations found online (Genius Español/English and Vocaloid Lyrics Wiki).
++/// Saves results in `.mlrc` without touching `.lrc` word-by-word files.
 +Future<void> runBatchJapaneseTranslations(
 +  BuildContext sourceContext,
 +  List<UnifiedLibraryItem> selectedItems, {
@@ -309,9 +310,9 @@ new file mode 100644
 +    final question = flow.question(
 +      title: 'Traducciones (japonés)',
 +      message: count == 1
-+          ? 'Se consultarán los servicios de letras integrados para buscar traducción al español (con respaldo en inglés) y guardarla en el archivo .mlrc sin modificar tu .lrc.'
-+          : 'Se revisarán $count canciones para solicitar traducciones de las canciones japonesas a los servicios de letras integrados (español con respaldo en inglés). Las canciones no japonesas o que ya tengan traducción se omitirán automáticamente.',
-+      confirmLabel: 'Solicitar traducciones',
++          ? 'Se buscará traducción al español en los servicios integrados y, si no hay, se traducirá automáticamente corroborándola con traducciones en internet (Genius / Vocaloid Wiki). Se guardará en .mlrc sin tocar tu .lrc.'
++          : 'Se revisarán $count canciones para traducir al español las canciones japonesas: primero en servicios integrados y luego con traductor gratuito corroborado con traducciones en internet. Las canciones no japonesas o ya traducidas al español se omitirán.',
++      confirmLabel: 'Traducir y corroborar',
 +      confirmIsDefault: true,
 +    );
 +    if (!(await question.ask() ?? false)) return;
@@ -328,190 +329,1308 @@ new file mode 100644
 +) async {
 +  final total = selectedItems.length;
 +  const mlrcStore = LyricsSidecarStore(extension: mlrcExtension);
++  final translator = JapaneseLyricsTranslator();
 +
-+  var savedSpanish = 0;
-+  var savedEnglish = 0;
++  var savedCorroborated = 0;
++  var savedMachine = 0;
 +  var alreadyTranslated = 0;
 +  var skippedNotJapanese = 0;
-+  var notFound = 0;
++  var noLyrics = 0;
 +  var failed = 0;
 +  var told = false;
 +
-+  final message = await BatchProgressDialog.run(
-+    context: context,
-+    flow: flow,
-+    title: 'Buscando traducciones (japonés)',
-+    total: total,
-+    icon: Icons.translate_rounded,
-+    canMinimize: true,
-+    single: true,
-+    onTold: () => told = true,
-+    action: (work) async {
-+      final providers = await _resolveTranslationProviders();
-+      if (providers.isEmpty) {
-+        work.failed = true;
-+        return work.summary = 'No hay servicios de letras integrados activos';
-+      }
++  try {
++    final message = await BatchProgressDialog.run(
++      context: context,
++      flow: flow,
++      title: 'Traduciendo canciones japonesas',
++      total: total,
++      icon: Icons.translate_rounded,
++      canMinimize: true,
++      single: true,
++      onCancel: translator.cancel,
++      onTold: () => told = true,
++      action: (work) async {
++        final providers = await _resolveTranslationProviders();
 +
-+      for (final (index, item) in selectedItems.indexed) {
-+        if (work.cancelled) break;
-+        final source = item.filePath;
-+        final cover = item.localCoverPath ?? item.coverUrl;
-+        work.update(
-+          current: index + 1,
-+          detail: item.trackName,
-+          cover: cover,
-+        );
-+
-+        if (source.isEmpty ||
-+            source.startsWith('http') ||
-+            !mlrcStore.canWrite(source)) {
-+          failed++;
-+          continue;
-+        }
-+
-+        final existing = await _readExistingLyrics(source);
-+        if (work.cancelled) break;
-+
-+        if (existing != null && lyricsHaveTranslation(existing.parsed)) {
-+          alreadyTranslated++;
-+          continue;
-+        }
-+
-+        final knownJapanese = existing != null
-+            ? _isJapaneseLyrics(existing.parsed)
-+            : _metadataLooksJapanese(item);
-+
-+        // When processing multiple tracks, skip songs confirmed not to be Japanese.
-+        // For a single selected song without local lyrics, check the fetched lyrics.
-+        if (existing != null && !knownJapanese) {
-+          skippedNotJapanese++;
-+          continue;
-+        }
-+        if (existing == null && !knownJapanese && total > 1) {
-+          skippedNotJapanese++;
-+          continue;
-+        }
-+
-+        final seconds =
-+            (item.historyItem?.duration ?? item.localItem?.duration) ??
-+            item.toTrack().duration;
-+        final durationMs = seconds > 0 ? seconds * 1000 : 0;
-+
-+        ({String raw, ParsedLyrics parsed, bool isSpanish})? best;
-+        var sawJapaneseOnline = knownJapanese;
-+
-+        for (final provider in providers) {
++        for (final (index, item) in selectedItems.indexed) {
 +          if (work.cancelled) break;
-+          try {
-+            final response = await PlatformBridge.getLyricsFromProvider(
-+              provider,
-+              trackName: item.trackName,
-+              artistName: item.artistName,
-+              durationMs: durationMs,
-+            ).timeout(_providerTimeout);
-+            if (work.cancelled) break;
-+            if (response['unavailable'] == true) continue;
-+            final raw = response['lyrics']?.toString() ?? '';
-+            if (!hasUsableLyricsContent(raw)) continue;
-+            final parsed = await LyricsParser.parseAsyncNative(raw);
-+            if (work.cancelled) break;
-+            if (_isJapaneseLyrics(parsed)) {
-+              sawJapaneseOnline = true;
-+            } else if (!knownJapanese) {
-+              continue;
-+            }
-+            if (!lyricsHaveTranslation(parsed)) continue;
-+            final spanish = _looksSpanish(parsed);
-+            if (spanish) {
-+              best = (raw: raw, parsed: parsed, isSpanish: true);
-+              break;
-+            }
-+            best ??= (raw: raw, parsed: parsed, isSpanish: false);
-+          } catch (e) {
-+            _log.d(
-+              'Provider $provider returned no translation for ${item.trackName}: $e',
-+            );
-+          }
-+        }
++          final source = item.filePath;
++          final cover = item.localCoverPath ?? item.coverUrl;
++          work.update(
++            current: index + 1,
++            detail: item.trackName,
++            cover: cover,
++          );
 +
-+        if (work.cancelled) break;
-+        if (!sawJapaneseOnline) {
-+          skippedNotJapanese++;
-+          continue;
-+        }
-+        if (best == null) {
-+          notFound++;
-+          continue;
-+        }
-+
-+        try {
-+          final merged = existing != null
-+              ? _mergeProviderTranslations(existing.parsed, best.parsed)
-+              : best.parsed;
-+          if (!lyricsHaveTranslation(merged)) {
-+            notFound++;
++          if (source.isEmpty ||
++              source.startsWith('http') ||
++              !mlrcStore.canWrite(source)) {
++            failed++;
 +            continue;
 +          }
-+          final rawBase = existing != null && existing.raw.trim().isNotEmpty
-+              ? existing.raw
-+              : best.raw;
-+          final mlrcContent = buildMlrc(raw: rawBase, shown: merged);
-+          await mlrcStore.write(source, mlrcContent);
-+          unawaited(SourceMetadataEvents.instance.publish(source));
-+          if (best.isSpanish) {
-+            savedSpanish++;
-+          } else {
-+            savedEnglish++;
++
++          var existing = await _readExistingLyrics(source);
++          if (work.cancelled) break;
++
++          // Skip only if a Spanish translation is already saved.
++          if (existing != null &&
++              lyricsHaveTranslation(existing.parsed) &&
++              _looksSpanish(existing.parsed)) {
++            alreadyTranslated++;
++            continue;
 +          }
-+        } catch (e) {
-+          _log.w('Could not save translation .mlrc for ${item.trackName}: $e');
-+          failed++;
++
++          // If the song already has a saved non-Spanish (e.g. English)
++          // translation, upgrade it cleanly to Spanish!
++          if (existing != null &&
++              lyricsHaveTranslation(existing.parsed) &&
++              _isJapaneseLyrics(existing.parsed)) {
++            work.update(
++              current: index + 1,
++              detail: 'Pasando a español · ${item.trackName}',
++              cover: cover,
++            );
++            final upgraded = await translator.translateEnglishLinesToSpanish(
++              existing.parsed,
++            );
++            if (work.cancelled) break;
++            if (upgraded != null && lyricsHaveTranslation(upgraded)) {
++              try {
++                final mlrcContent = buildMlrc(
++                  raw: existing.raw,
++                  shown: upgraded,
++                );
++                await mlrcStore.write(source, mlrcContent);
++                unawaited(SourceMetadataEvents.instance.publish(source));
++                savedCorroborated++;
++                continue;
++              } catch (e) {
++                _log.w('Could not save upgraded .mlrc for ${item.trackName}: $e');
++              }
++            }
++          }
++
++          final seconds =
++              (item.historyItem?.duration ?? item.localItem?.duration) ??
++              item.toTrack().duration;
++          final durationMs = seconds > 0 ? seconds * 1000 : 0;
++
++          // If no local lyrics exist yet, try fetching them online when single
++          // selection or when metadata looks Japanese.
++          if (existing == null) {
++            if (!_metadataLooksJapanese(item) && total > 1) {
++              skippedNotJapanese++;
++              continue;
++            }
++            try {
++              final fetched = await PlatformBridge.getLyricsLRCWithSource(
++                '',
++                item.trackName,
++                item.artistName,
++                durationMs: durationMs,
++              ).timeout(_providerTimeout);
++              if (work.cancelled) break;
++              final raw = fetched['lyrics']?.toString() ?? '';
++              if (hasUsableLyricsContent(raw)) {
++                final parsed = await LyricsParser.parseAsyncNative(raw);
++                existing = (raw: raw, parsed: parsed);
++              }
++            } catch (e) {
++              _log.d('Online base lyrics lookup failed for ${item.trackName}: $e');
++            }
++          }
++
++          if (work.cancelled) break;
++          if (existing == null || existing.parsed.isEmpty) {
++            noLyrics++;
++            continue;
++          }
++          if (!_isJapaneseLyrics(existing.parsed)) {
++            skippedNotJapanese++;
++            continue;
++          }
++
++          // Tier 1: Check built-in lyrics providers for official Spanish or
++          // official English translations.
++          ({String raw, ParsedLyrics parsed, bool isSpanish})? providerHit;
++          if (providers.isNotEmpty) {
++            work.update(
++              current: index + 1,
++              detail: 'Consultando servicios · ${item.trackName}',
++              cover: cover,
++            );
++            for (final provider in providers) {
++              if (work.cancelled) break;
++              try {
++                final response = await PlatformBridge.getLyricsFromProvider(
++                  provider,
++                  trackName: item.trackName,
++                  artistName: item.artistName,
++                  durationMs: durationMs,
++                ).timeout(_providerTimeout);
++                if (work.cancelled) break;
++                if (response['unavailable'] == true) continue;
++                final raw = response['lyrics']?.toString() ?? '';
++                if (!hasUsableLyricsContent(raw)) continue;
++                final parsed = await LyricsParser.parseAsyncNative(raw);
++                if (work.cancelled) break;
++                if (!lyricsHaveTranslation(parsed)) continue;
++                final spanish = _looksSpanish(parsed);
++                if (spanish) {
++                  providerHit = (raw: raw, parsed: parsed, isSpanish: true);
++                  break;
++                }
++                providerHit ??= (raw: raw, parsed: parsed, isSpanish: false);
++              } catch (e) {
++                _log.d(
++                  'Provider $provider returned no translation for ${item.trackName}: $e',
++                );
++              }
++            }
++          }
++          if (work.cancelled) break;
++
++          ParsedLyrics? finalLyrics;
++          var corroborated = false;
++
++          if (providerHit != null) {
++            if (providerHit.isSpanish) {
++              finalLyrics = _mergeProviderTranslations(
++                existing.parsed,
++                providerHit.parsed,
++              );
++              corroborated = true;
++            } else {
++              // Official English translation from Apple/TTML -> translate to ES!
++              work.update(
++                current: index + 1,
++                detail: 'Traduciendo oficial (EN→ES) · ${item.trackName}',
++                cover: cover,
++              );
++              final translatedProvider = await translator
++                  .translateEnglishLinesToSpanish(providerHit.parsed);
++              if (work.cancelled) break;
++              if (translatedProvider != null &&
++                  lyricsHaveTranslation(translatedProvider)) {
++                finalLyrics = _mergeProviderTranslations(
++                  existing.parsed,
++                  translatedProvider,
++                );
++                corroborated = true;
++              }
++            }
++          }
++
++          // Tier 2 + 3: Translate with free translator & corroborate against
++          // human translations on the internet (Genius / Vocaloid Wiki).
++          if (finalLyrics == null || !lyricsHaveTranslation(finalLyrics)) {
++            final result = await translator.translateAndCorroborate(
++              baseLyrics: existing.parsed,
++              trackName: item.trackName,
++              artistName: item.artistName,
++              onStage: (stage) {
++                if (!work.cancelled) {
++                  work.update(
++                    current: index + 1,
++                    detail: '$stage · ${item.trackName}',
++                    cover: cover,
++                  );
++                }
++              },
++            );
++            if (work.cancelled) break;
++            if (result != null && lyricsHaveTranslation(result.lyrics)) {
++              finalLyrics = result.lyrics;
++              corroborated =
++                  result.origin == JapaneseTranslationOrigin.corroboratedWeb;
++            }
++          }
++
++          if (work.cancelled) break;
++          if (finalLyrics == null || !lyricsHaveTranslation(finalLyrics)) {
++            failed++;
++            continue;
++          }
++
++          try {
++            final mlrcContent = buildMlrc(
++              raw: existing.raw,
++              shown: finalLyrics,
++            );
++            await mlrcStore.write(source, mlrcContent);
++            unawaited(SourceMetadataEvents.instance.publish(source));
++            if (corroborated) {
++              savedCorroborated++;
++            } else {
++              savedMachine++;
++            }
++          } catch (e) {
++            _log.w(
++              'Could not save translation .mlrc for ${item.trackName}: $e',
++            );
++            failed++;
++          }
++        }
++
++        final savedTotal = savedCorroborated + savedMachine;
++        final parts = <String>[
++          if (savedCorroborated > 0)
++            savedCorroborated == 1
++                ? '1 corroborada con internet'
++                : '$savedCorroborated corroboradas con internet',
++          if (savedMachine > 0)
++            savedMachine == 1
++                ? '1 traducida al español'
++                : '$savedMachine traducidas al español',
++          if (alreadyTranslated > 0)
++            alreadyTranslated == 1
++                ? '1 ya estaba en español'
++                : '$alreadyTranslated ya estaban en español',
++          if (skippedNotJapanese > 0)
++            skippedNotJapanese == 1
++                ? '1 no japonesa omitida'
++                : '$skippedNotJapanese no japonesas omitidas',
++          if (noLyrics > 0)
++            noLyrics == 1 ? '1 sin letra' : '$noLyrics sin letra',
++          if (failed > 0) failed == 1 ? '1 error' : '$failed errores',
++        ];
++        final summary = work.cancelled
++            ? (parts.isEmpty
++                  ? 'Proceso detenido'
++                  : 'Detenido · ${parts.join(' · ')}')
++            : (parts.isEmpty
++                  ? 'No se tradujeron canciones'
++                  : parts.join(' · '));
++        work.failed =
++            savedTotal == 0 &&
++            alreadyTranslated == 0 &&
++            skippedNotJapanese == 0 &&
++            !work.cancelled;
++        work.incomplete = work.cancelled || noLyrics > 0 || failed > 0;
++        return work.summary = summary;
++      },
++    );
++    flow.close();
++    if (!told && context.mounted) {
++      showAppSnackBar(context, content: Text(message));
++    }
++  } finally {
++    translator.dispose();
++  }
++}
+diff --git a/lib/services/japanese_lyrics_translator.dart b/lib/services/japanese_lyrics_translator.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/services/japanese_lyrics_translator.dart
+@@ -0,0 +1,1010 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:math' as math;
++
++import 'package:html/dom.dart' as dom;
++import 'package:html/parser.dart' as html_parser;
++import 'package:http/http.dart' as http;
++import 'package:mornye/services/lyrics_translation.dart';
++import 'package:mornye/utils/logger.dart';
++import 'package:mornye/utils/lyrics_parser.dart';
++
++final _log = AppLogger('JapaneseLyricsTranslator');
++
++enum JapaneseTranslationOrigin {
++  /// Official Spanish translation from a built-in lyrics provider.
++  providerSpanish,
++
++  /// Official English translation from a built-in provider, translated to Spanish.
++  providerEnglishToSpanish,
++
++  /// Machine translation corroborated and refined with a human translation
++  /// found on the internet (Genius / Vocaloid Lyrics Wiki).
++  corroboratedWeb,
++
++  /// Direct Japanese-to-Spanish free machine translation (no web match found).
++  machineSpanish,
++}
++
++class JapaneseTranslationResult {
++  const JapaneseTranslationResult({
++    required this.lyrics,
++    required this.origin,
++    this.sourceName,
++    this.corroboratedLines = 0,
++  });
++
++  final ParsedLyrics lyrics;
++  final JapaneseTranslationOrigin origin;
++  final String? sourceName;
++  final int corroboratedLines;
++}
++
++class _WebHumanTranslation {
++  const _WebHumanTranslation({
++    required this.lines,
++    required this.isSpanish,
++    required this.sourceName,
++  });
++
++  final List<String> lines;
++  final bool isSpanish;
++  final String sourceName;
++}
++
++/// Free, keyless translator for Japanese song lyrics that translates every line
++/// to Spanish and corroborates/refines the result against human translations
++/// available online (Genius Español/English and Vocaloid Lyrics Wiki).
++class JapaneseLyricsTranslator {
++  JapaneseLyricsTranslator({http.Client? client})
++    : _client = client ?? http.Client(),
++      _ownsClient = client == null;
++
++  final http.Client _client;
++  final bool _ownsClient;
++  bool _cancelled = false;
++
++  static const _httpTimeout = Duration(seconds: 15);
++  static const _browserHeaders = <String, String>{
++    'User-Agent':
++        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
++        '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
++    'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
++    'Accept-Language': 'es-MX,es;q=0.9,en;q=0.8',
++  };
++
++  static final _japaneseChar = RegExp(
++    r'[\u3040-\u30FF\u31F0-\u31FF\uFF66-\uFF9F\u4E00-\u9FFF]',
++  );
++  static final _parenMeta = RegExp(
++    r'\s*[\(\[][^\)\]]*(?:feat\.?|ft\.?|with\s+|remaster|tv\s+size|full|ver\.?|version|instrumental|off\s+vocal|romaji)[^\)\]]*[\)\]]',
++    caseSensitive: false,
++  );
++  static final _artistSplit = RegExp(
++    r'\s*(?:,|&|;|\bfeat\.?\b|\bft\.?\b|\bx\b|\bwith\b|/)\s*',
++    caseSensitive: false,
++  );
++  static final _sectionHeader = RegExp(r'^\[[^\]]{1,60}\]$');
++  static final _nonAlphaNum = RegExp(r'[^a-z0-9\s]+');
++  static final _multiSpace = RegExp(r'\s+');
++  static final _hasLetter = RegExp(r'[\p{L}]', unicode: true);
++
++  static const _spanishStopWords = <String>{
++    'el',
++    'la',
++    'los',
++    'las',
++    'un',
++    'una',
++    'unos',
++    'unas',
++    'de',
++    'del',
++    'en',
++    'y',
++    'o',
++    'a',
++    'al',
++    'que',
++    'por',
++    'para',
++    'con',
++    'sin',
++    'es',
++    'se',
++    'su',
++    'sus',
++    'lo',
++    'le',
++    'les',
++    'me',
++    'te',
++    'mi',
++    'mis',
++    'tu',
++    'tus',
++    'no',
++    'si',
++    'ya',
++    'mas',
++    'pero',
++    'como',
++    'este',
++    'esta',
++    'eso',
++    'esa',
++  };
++
++  void cancel() {
++    _cancelled = true;
++    if (_ownsClient) {
++      try {
++        _client.close();
++      } catch (_) {}
++    }
++  }
++
++  void dispose() {
++    if (_ownsClient) {
++      try {
++        _client.close();
++      } catch (_) {}
++    }
++  }
++
++  /// Translates [englishLyrics] (already line-aligned from a built-in provider)
++  /// from English into Spanish.
++  Future<ParsedLyrics?> translateEnglishLinesToSpanish(
++    ParsedLyrics englishLyrics,
++  ) async {
++    if (_cancelled) return null;
++    final indices = <int>[];
++    final uniqueEn = <String>[];
++    final seen = <String>{};
++    for (var i = 0; i < englishLyrics.lines.length; i++) {
++      final line = englishLyrics.lines[i];
++      if (line.isBackground) continue;
++      final en = line.translation?.trim() ?? '';
++      if (en.isEmpty || !_hasLetter.hasMatch(en)) continue;
++      indices.add(i);
++      if (seen.add(en)) uniqueEn.add(en);
++    }
++    if (uniqueEn.isEmpty) return null;
++
++    final translated = await _translateBatchMap(uniqueEn, sourceLang: 'en');
++    if (_cancelled || translated.isEmpty) return null;
++
++    var changed = false;
++    final updatedLines = <LyricLine>[];
++    for (var i = 0; i < englishLyrics.lines.length; i++) {
++      final line = englishLyrics.lines[i];
++      final en = line.translation?.trim() ?? '';
++      final es = !line.isBackground && en.isNotEmpty ? translated[en] : null;
++      if (es != null && es.isNotEmpty) {
++        changed = true;
++        updatedLines.add(line.withTranslation(es));
++      } else {
++        updatedLines.add(line);
++      }
++    }
++    if (!changed) return null;
++    return ParsedLyrics(
++      synced: englishLyrics.synced,
++      wordSynced: englishLyrics.wordSynced,
++      lines: List.unmodifiable(updatedLines),
++      plainText: englishLyrics.plainText,
++      writers: englishLyrics.writers,
++      provider: englishLyrics.provider,
++    );
++  }
++
++  /// Translates [baseLyrics] from Japanese to Spanish using a free online
++  /// translator, then searches for human translations on the internet (Genius
++  /// Español/English and Vocaloid Lyrics Wiki) to corroborate and improve the
++  /// phrasing while preserving exact line alignment and timestamps.
++  Future<JapaneseTranslationResult?> translateAndCorroborate({
++    required ParsedLyrics baseLyrics,
++    required String trackName,
++    required String artistName,
++    void Function(String stage)? onStage,
++  }) async {
++    if (_cancelled) return null;
++
++    final targetIndices = <int>[];
++    final sourceTexts = <String>[];
++    for (var i = 0; i < baseLyrics.lines.length; i++) {
++      final line = baseLyrics.lines[i];
++      if (line.isBackground) continue;
++      final clean = translatableLyricText(line.text);
++      if (clean.isEmpty || !_hasLetter.hasMatch(clean)) continue;
++      targetIndices.add(i);
++      sourceTexts.add(clean);
++    }
++    if (targetIndices.isEmpty) return null;
++
++    // Step 1: Translate unique lyric lines to Spanish (ja -> es, auto -> es for
++    // mixed English lines inside Japanese songs).
++    onStage?.call('Traduciendo');
++    final jaUnique = <String>[];
++    final autoUnique = <String>[];
++    final seenJa = <String>{};
++    final seenAuto = <String>{};
++    for (final text in sourceTexts) {
++      if (_japaneseChar.hasMatch(text)) {
++        if (seenJa.add(text)) jaUnique.add(text);
++      } else {
++        if (seenAuto.add(text)) autoUnique.add(text);
++      }
++    }
++
++    final translatedMap = <String, String>{};
++    if (jaUnique.isNotEmpty) {
++      translatedMap.addAll(
++        await _translateBatchMap(jaUnique, sourceLang: 'ja'),
++      );
++    }
++    if (_cancelled) return null;
++    if (autoUnique.isNotEmpty) {
++      translatedMap.addAll(
++        await _translateBatchMap(autoUnique, sourceLang: 'auto'),
++      );
++    }
++    if (_cancelled || translatedMap.isEmpty) return null;
++
++    final baselineEs = <String>[
++      for (final src in sourceTexts) (translatedMap[src] ?? '').trim(),
++    ];
++    if (baselineEs.every((line) => line.isEmpty)) return null;
++
++    // Step 2: Search for human translations on the internet and corroborate.
++    onStage?.call('Corroborando en internet');
++    final webCandidates = await _fetchWebHumanTranslations(
++      trackName: trackName,
++      artistName: artistName,
++    );
++    if (_cancelled) return null;
++
++    List<String> finalEs = baselineEs;
++    var origin = JapaneseTranslationOrigin.machineSpanish;
++    String? sourceName;
++    var corroboratedCount = 0;
++
++    for (final candidate in webCandidates) {
++      if (_cancelled) return null;
++      if (candidate.lines.length < 4) continue;
++      final candidateEs = candidate.isSpanish
++          ? candidate.lines
++          : await _translateLinesList(candidate.lines, sourceLang: 'en');
++      if (_cancelled || candidateEs.isEmpty) continue;
++
++      final alignment = _alignAndCorroborate(
++        baselineEs: baselineEs,
++        candidateEs: candidateEs,
++      );
++      if (alignment.accepted) {
++        finalEs = alignment.mergedLines;
++        origin = JapaneseTranslationOrigin.corroboratedWeb;
++        sourceName = candidate.sourceName;
++        corroboratedCount = alignment.corroboratedCount;
++        break;
++      }
++    }
++
++    final byLineIndex = <int, String>{};
++    for (var k = 0; k < targetIndices.length; k++) {
++      final value = finalEs[k].trim();
++      if (value.isNotEmpty) {
++        byLineIndex[targetIndices[k]] = value;
++      }
++    }
++    if (byLineIndex.isEmpty) return null;
++
++    final mergedLines = <LyricLine>[
++      for (var i = 0; i < baseLyrics.lines.length; i++)
++        if (byLineIndex[i] case final es?)
++          baseLyrics.lines[i].withTranslation(es)
++        else
++          baseLyrics.lines[i],
++    ];
++
++    return JapaneseTranslationResult(
++      lyrics: ParsedLyrics(
++        synced: baseLyrics.synced,
++        wordSynced: baseLyrics.wordSynced,
++        lines: List.unmodifiable(mergedLines),
++        plainText: baseLyrics.plainText,
++        writers: baseLyrics.writers,
++        provider: baseLyrics.provider,
++      ),
++      origin: origin,
++      sourceName: sourceName,
++      corroboratedLines: corroboratedCount,
++    );
++  }
++
++  // ---------------------------------------------------------------------------
++  // Free translation backends: Google Translate (gtx) + MyMemory fallback
++  // ---------------------------------------------------------------------------
++
++  Future<List<String>> _translateLinesList(
++    List<String> lines, {
++    required String sourceLang,
++  }) async {
++    final unique = <String>[];
++    final seen = <String>{};
++    for (final line in lines) {
++      final trimmed = line.trim();
++      if (trimmed.isNotEmpty && seen.add(trimmed)) {
++        unique.add(trimmed);
++      }
++    }
++    if (unique.isEmpty) return const [];
++    final map = await _translateBatchMap(unique, sourceLang: sourceLang);
++    if (_cancelled || map.isEmpty) return const [];
++    return [for (final line in lines) (map[line.trim()] ?? line.trim()).trim()];
++  }
++
++  Future<Map<String, String>> _translateBatchMap(
++    List<String> uniqueLines, {
++    required String sourceLang,
++  }) async {
++    final result = <String, String>{};
++    final batches = <List<String>>[];
++    var current = <String>[];
++    var currentChars = 0;
++
++    for (final line in uniqueLines) {
++      if (current.isNotEmpty &&
++          (current.length >= 12 || currentChars + line.length > 1300)) {
++        batches.add(current);
++        current = <String>[];
++        currentChars = 0;
++      }
++      current.add(line);
++      currentChars += line.length + 1;
++    }
++    if (current.isNotEmpty) batches.add(current);
++
++    for (var b = 0; b < batches.length; b++) {
++      if (_cancelled) break;
++      final batch = batches[b];
++      final translated = await _translateBatchRecursive(
++        batch,
++        sourceLang: sourceLang,
++      );
++      result.addAll(translated);
++      if (b + 1 < batches.length && !_cancelled) {
++        await Future<void>.delayed(const Duration(milliseconds: 140));
++      }
++    }
++    return result;
++  }
++
++  Future<Map<String, String>> _translateBatchRecursive(
++    List<String> lines, {
++    required String sourceLang,
++  }) async {
++    if (_cancelled || lines.isEmpty) return const {};
++    final joined = lines.join('\n');
++    final raw = await _googleTranslate(joined, sourceLang: sourceLang);
++    if (_cancelled) return const {};
++
++    if (raw != null && raw.trim().isNotEmpty) {
++      final split = raw.split('\n').map((s) => s.trim()).toList();
++      if (split.length == lines.length) {
++        return {
++          for (var i = 0; i < lines.length; i++)
++            if (split[i].isNotEmpty) lines[i]: split[i],
++        };
++      }
++      if (lines.length == 1) {
++        final single = raw.replaceAll('\n', ' ').trim();
++        return single.isNotEmpty ? {lines.first: single} : const {};
++      }
++    }
++
++    if (lines.length > 1) {
++      final mid = lines.length ~/ 2;
++      final left = await _translateBatchRecursive(
++        lines.sublist(0, mid),
++        sourceLang: sourceLang,
++      );
++      final right = await _translateBatchRecursive(
++        lines.sublist(mid),
++        sourceLang: sourceLang,
++      );
++      return {...left, ...right};
++    }
++
++    // Single-line fallback via MyMemory if Google Translate failed/rate-limited.
++    final fallback = await _myMemoryTranslate(
++      lines.first,
++      sourceLang: sourceLang == 'auto' ? 'en' : sourceLang,
++    );
++    if (fallback != null && fallback.isNotEmpty) {
++      return {lines.first: fallback};
++    }
++    return const {};
++  }
++
++  Future<String?> _googleTranslate(
++    String text, {
++    required String sourceLang,
++  }) async {
++    if (_cancelled || text.trim().isEmpty) return null;
++    try {
++      final uri = Uri.https('translate.googleapis.com', '/translate_a/single', {
++        'client': 'gtx',
++        'sl': sourceLang,
++        'tl': 'es',
++        'dt': 't',
++        'q': text,
++      });
++      final response = await _client
++          .get(uri, headers: _browserHeaders)
++          .timeout(_httpTimeout);
++      if (response.statusCode != 200) return null;
++      final body = utf8.decode(response.bodyBytes, allowMalformed: true);
++      final decoded = jsonDecode(body);
++      if (decoded is! List || decoded.isEmpty || decoded[0] is! List) {
++        return null;
++      }
++      final buffer = StringBuffer();
++      for (final part in decoded[0] as List) {
++        if (part is List && part.isNotEmpty && part[0] is String) {
++          buffer.write(part[0] as String);
++        }
++      }
++      final out = buffer.toString();
++      return out.trim().isEmpty ? null : out;
++    } catch (e) {
++      _log.d('Google Translate request failed ($sourceLang->es): $e');
++      return null;
++    }
++  }
++
++  Future<String?> _myMemoryTranslate(
++    String text, {
++    required String sourceLang,
++  }) async {
++    if (_cancelled || text.trim().isEmpty || text.length > 480) return null;
++    try {
++      final uri = Uri.https('api.mymemory.translated.net', '/get', {
++        'q': text,
++        'langpair': '$sourceLang|es',
++      });
++      final response = await _client
++          .get(uri, headers: _browserHeaders)
++          .timeout(_httpTimeout);
++      if (response.statusCode != 200) return null;
++      final body = utf8.decode(response.bodyBytes, allowMalformed: true);
++      final decoded = jsonDecode(body);
++      if (decoded is! Map<String, dynamic>) return null;
++      final data = decoded['responseData'];
++      if (data is! Map<String, dynamic>) return null;
++      final translated = (data['translatedText']?.toString() ?? '').trim();
++      if (translated.isEmpty ||
++          translated.toUpperCase().contains('MYMEMORY WARNING')) {
++        return null;
++      }
++      return translated;
++    } catch (e) {
++      _log.d('MyMemory fallback failed: $e');
++      return null;
++    }
++  }
++
++  // ---------------------------------------------------------------------------
++  // Online human translations: Genius (Español / English) & Vocaloid Lyrics Wiki
++  // ---------------------------------------------------------------------------
++
++  Future<List<_WebHumanTranslation>> _fetchWebHumanTranslations({
++    required String trackName,
++    required String artistName,
++  }) async {
++    final results = <_WebHumanTranslation>[];
++    final cleanTitle = _cleanTitle(trackName);
++    final primaryArtist = _primaryArtist(artistName);
++    if (cleanTitle.isEmpty) return results;
++
++    // 1. Genius Spanish translation (highest priority human Spanish)
++    final geniusEs = await _fetchGeniusTranslation(
++      cleanTitle: cleanTitle,
++      primaryArtist: primaryArtist,
++      spanish: true,
++    );
++    if (geniusEs != null) results.add(geniusEs);
++    if (_cancelled) return results;
++
++    // 2. Genius English translation (will be translated en->es and corroborated)
++    final geniusEn = await _fetchGeniusTranslation(
++      cleanTitle: cleanTitle,
++      primaryArtist: primaryArtist,
++      spanish: false,
++    );
++    if (geniusEn != null) results.add(geniusEn);
++    if (_cancelled) return results;
++
++    // 3. Vocaloid Lyrics Wiki (MediaWiki API, rich J-Pop / Vocaloid archive)
++    if (results.isEmpty) {
++      final wiki = await _fetchVocaloidWikiTranslation(
++        cleanTitle: cleanTitle,
++        primaryArtist: primaryArtist,
++      );
++      if (wiki != null) results.add(wiki);
++    }
++
++    return results;
++  }
++
++  Future<_WebHumanTranslation?> _fetchGeniusTranslation({
++    required String cleanTitle,
++    required String primaryArtist,
++    required bool spanish,
++  }) async {
++    final suffix = spanish ? 'Traducción al Español' : 'English Translation';
++    final queries = <String>[
++      if (primaryArtist.isNotEmpty) '$cleanTitle $primaryArtist $suffix',
++      '$cleanTitle $suffix',
++    ];
++    String? bestUrl;
++    for (final query in queries) {
++      if (_cancelled) return null;
++      bestUrl = await _searchGeniusUrl(
++        query: query,
++        cleanTitle: cleanTitle,
++        primaryArtist: primaryArtist,
++        spanish: spanish,
++      );
++      if (bestUrl != null) break;
++    }
++    if (bestUrl == null || _cancelled) return null;
++
++    final lines = await _scrapeGeniusLyricsLines(bestUrl);
++    if (lines.length < 4) return null;
++    return _WebHumanTranslation(
++      lines: lines,
++      isSpanish: spanish,
++      sourceName: spanish ? 'Genius Español' : 'Genius (EN→ES)',
++    );
++  }
++
++  Future<String?> _searchGeniusUrl({
++    required String query,
++    required String cleanTitle,
++    required String primaryArtist,
++    required bool spanish,
++  }) async {
++    try {
++      final uri = Uri.https('genius.com', '/api/search/multi', {
++        'q': query,
++        'per_page': '6',
++      });
++      final response = await _client
++          .get(uri, headers: _browserHeaders)
++          .timeout(_httpTimeout);
++      if (response.statusCode != 200) return null;
++      final body = utf8.decode(response.bodyBytes, allowMalformed: true);
++      final decoded = jsonDecode(body);
++      if (decoded is! Map<String, dynamic>) return null;
++      final resp = decoded['response'];
++      if (resp is! Map<String, dynamic>) return null;
++      final sections = resp['sections'];
++      if (sections is! List) return null;
++
++      final titleNorm = _normalizeAscii(cleanTitle);
++      final artistNorm = _normalizeAscii(primaryArtist);
++
++      String? bestUrl;
++      var bestScore = 0;
++
++      for (final section in sections) {
++        if (section is! Map<String, dynamic>) continue;
++        final hits = section['hits'];
++        if (hits is! List) continue;
++        for (final hit in hits) {
++          if (hit is! Map<String, dynamic>) continue;
++          if (hit['type'] != 'song') continue;
++          final song = hit['result'];
++          if (song is! Map<String, dynamic>) continue;
++          final url = (song['url']?.toString() ?? '').trim();
++          if (!url.startsWith('https://genius.com/') &&
++              !url.startsWith('https://www.genius.com/')) {
++            continue;
++          }
++          final title = (song['title']?.toString() ?? '').trim();
++          final artist = (song['artist_names']?.toString() ?? '').trim();
++          final hay = _normalizeAscii('$title $url $artist');
++
++          final isTranslationPage = spanish
++              ? (hay.contains('traduccion al espanol') ||
++                    hay.contains('spanish translation') ||
++                    hay.contains('genius traducciones al espanol'))
++              : (hay.contains('english translation') ||
++                    hay.contains('genius english translations'));
++          if (!isTranslationPage) continue;
++
++          var score = 10;
++          if (titleNorm.isNotEmpty && hay.contains(titleNorm)) {
++            score += 40;
++          } else {
++            final titleTokens = _tokens(titleNorm);
++            final hayTokens = _tokens(hay);
++            if (titleTokens.isNotEmpty) {
++              final overlap = titleTokens.intersection(hayTokens).length;
++              score += (overlap * 30) ~/ titleTokens.length;
++            }
++          }
++          if (artistNorm.isNotEmpty && hay.contains(artistNorm)) {
++            score += 20;
++          }
++          // For Japanese titles whose Genius page uses romaji/English, require
++          // at least either title overlap or artist match.
++          if (score < 20 && titleNorm.isNotEmpty) continue;
++          if (score > bestScore) {
++            bestScore = score;
++            bestUrl = url;
++          }
++        }
++      }
++      return bestUrl;
++    } catch (e) {
++      _log.d('Genius search failed: $e');
++      return null;
++    }
++  }
++
++  Future<List<String>> _scrapeGeniusLyricsLines(String url) async {
++    try {
++      final response = await _client
++          .get(Uri.parse(url), headers: _browserHeaders)
++          .timeout(_httpTimeout);
++      if (response.statusCode != 200) return const [];
++      final body = utf8.decode(response.bodyBytes, allowMalformed: true);
++      final document = html_parser.parse(body);
++      final containers = document.querySelectorAll(
++        '[data-lyrics-container="true"]',
++      );
++      if (containers.isEmpty) return const [];
++
++      final buffer = StringBuffer();
++      void walk(dom.Node node) {
++        if (node is dom.Element) {
++          if (node.attributes['data-exclude-from-selection'] == 'true') {
++            return;
++          }
++          if (node.localName == 'br') {
++            buffer.write('\n');
++            return;
++          }
++          for (final child in node.nodes) {
++            walk(child);
++          }
++          if (node.localName == 'p' || node.localName == 'div') {
++            buffer.write('\n');
++          }
++        } else if (node.nodeType == dom.Node.TEXT_NODE) {
++          buffer.write(node.text ?? '');
 +        }
 +      }
 +
-+      final savedTotal = savedSpanish + savedEnglish;
-+      final parts = <String>[
-+        if (savedSpanish > 0)
-+          savedSpanish == 1
-+              ? '1 en español'
-+              : '$savedSpanish en español',
-+        if (savedEnglish > 0)
-+          savedEnglish == 1
-+              ? '1 en inglés (respaldo)'
-+              : '$savedEnglish en inglés (respaldo)',
-+        if (alreadyTranslated > 0)
-+          alreadyTranslated == 1
-+              ? '1 ya tenía traducción'
-+              : '$alreadyTranslated ya tenían traducción',
-+        if (skippedNotJapanese > 0)
-+          skippedNotJapanese == 1
-+              ? '1 no japonesa omitida'
-+              : '$skippedNotJapanese no japonesas omitidas',
-+        if (notFound > 0)
-+          notFound == 1
-+              ? '1 sin traducción disponible'
-+              : '$notFound sin traducción disponible',
-+        if (failed > 0) failed == 1 ? '1 error' : '$failed errores',
-+      ];
-+      final summary = work.cancelled
-+          ? (parts.isEmpty
-+                ? 'Proceso detenido'
-+                : 'Detenido · ${parts.join(' · ')}')
-+          : (parts.isEmpty
-+                ? 'No se encontraron traducciones'
-+                : parts.join(' · '));
-+      work.failed =
-+          savedTotal == 0 &&
-+          alreadyTranslated == 0 &&
-+          skippedNotJapanese == 0 &&
-+          !work.cancelled;
-+      work.incomplete = work.cancelled || notFound > 0 || failed > 0;
-+      return work.summary = summary;
-+    },
-+  );
-+  flow.close();
-+  if (!told && context.mounted) {
-+    showAppSnackBar(context, content: Text(message));
++      for (final container in containers) {
++        walk(container);
++        buffer.write('\n');
++      }
++
++      return _cleanWebLyricLines(buffer.toString());
++    } catch (e) {
++      _log.d('Genius scrape failed for $url: $e');
++      return const [];
++    }
++  }
++
++  Future<_WebHumanTranslation?> _fetchVocaloidWikiTranslation({
++    required String cleanTitle,
++    required String primaryArtist,
++  }) async {
++    try {
++      final query = primaryArtist.isNotEmpty
++          ? '$cleanTitle $primaryArtist'
++          : cleanTitle;
++      final searchUri = Uri.https('vocaloidlyrics.miraheze.org', '/w/api.php', {
++        'action': 'query',
++        'list': 'search',
++        'srsearch': query,
++        'srlimit': '3',
++        'format': 'json',
++      });
++      final searchResp = await _client
++          .get(searchUri, headers: _browserHeaders)
++          .timeout(_httpTimeout);
++      if (searchResp.statusCode != 200 || _cancelled) return null;
++      final searchJson = jsonDecode(
++        utf8.decode(searchResp.bodyBytes, allowMalformed: true),
++      );
++      final hits =
++          (searchJson is Map ? searchJson['query'] : null)?['search'] as List?;
++      if (hits == null || hits.isEmpty) return null;
++
++      final pageTitle = (hits.first is Map ? hits.first['title'] : null)
++          ?.toString()
++          .trim();
++      if (pageTitle == null || pageTitle.isEmpty) return null;
++
++      final parseUri = Uri.https('vocaloidlyrics.miraheze.org', '/w/api.php', {
++        'action': 'parse',
++        'page': pageTitle,
++        'prop': 'text',
++        'format': 'json',
++      });
++      final parseResp = await _client
++          .get(parseUri, headers: _browserHeaders)
++          .timeout(_httpTimeout);
++      if (parseResp.statusCode != 200 || _cancelled) return null;
++      final parseJson = jsonDecode(
++        utf8.decode(parseResp.bodyBytes, allowMalformed: true),
++      );
++      final htmlText =
++          (parseJson is Map ? parseJson['parse'] : null)?['text']?['*']
++              ?.toString();
++      if (htmlText == null || htmlText.isEmpty) return null;
++
++      final document = html_parser.parse(htmlText);
++      for (final table in document.querySelectorAll('table')) {
++        final rows = table.querySelectorAll('tr');
++        if (rows.length < 3) continue;
++        final headers = rows.first
++            .querySelectorAll('th, td')
++            .map((e) => _normalizeAscii(e.text))
++            .toList();
++        var colIdx = headers.indexWhere(
++          (h) => h.contains('spanish') || h.contains('espanol'),
++        );
++        var isSpanish = colIdx >= 0;
++        if (colIdx < 0) {
++          colIdx = headers.indexWhere((h) => h.contains('english'));
++          isSpanish = false;
++        }
++        if (colIdx < 0) continue;
++
++        final buffer = StringBuffer();
++        void walkCell(dom.Node node) {
++          if (node is dom.Element) {
++            if (node.localName == 'br') {
++              buffer.write('\n');
++              return;
++            }
++            for (final child in node.nodes) {
++              walkCell(child);
++            }
++            if (node.localName == 'p' || node.localName == 'div') {
++              buffer.write('\n');
++            }
++          } else if (node.nodeType == dom.Node.TEXT_NODE) {
++            buffer.write(node.text ?? '');
++          }
++        }
++        for (final row in rows.skip(1)) {
++          final cells = row.querySelectorAll('td');
++          if (colIdx >= cells.length) continue;
++          walkCell(cells[colIdx]);
++          buffer.write('\n');
++        }
++        final lines = _cleanWebLyricLines(buffer.toString());
++        if (lines.length >= 4) {
++          return _WebHumanTranslation(
++            lines: lines,
++            isSpanish: isSpanish,
++            sourceName: isSpanish
++                ? 'Vocaloid Wiki (ES)'
++                : 'Vocaloid Wiki (EN→ES)',
++          );
++        }
++      }
++      return null;
++    } catch (e) {
++      _log.d('Vocaloid Wiki lookup failed: $e');
++      return null;
++    }
++  }
++
++  List<String> _cleanWebLyricLines(String raw) {
++    final cleaned = <String>[];
++    for (final line in raw.replaceAll('\u00a0', ' ').split('\n')) {
++      final trimmed = line.replaceAll(_multiSpace, ' ').trim();
++      if (trimmed.isEmpty) continue;
++      if (_sectionHeader.hasMatch(trimmed)) continue;
++      if (!_hasLetter.hasMatch(trimmed)) continue;
++      cleaned.add(trimmed);
++    }
++    return cleaned;
++  }
++
++  // ---------------------------------------------------------------------------
++  // Corroboration & monotonic sliding-window alignment
++  // ---------------------------------------------------------------------------
++
++  ({bool accepted, List<String> mergedLines, int corroboratedCount})
++  _alignAndCorroborate({
++    required List<String> baselineEs,
++    required List<String> candidateEs,
++  }) {
++    final n = baselineEs.length;
++    final m = candidateEs.length;
++    if (n == 0 || m < 4) {
++      return (accepted: false, mergedLines: baselineEs, corroboratedCount: 0);
++    }
++    if (m < (n * 0.45).floor() || m > (n * 2.0).ceil()) {
++      return (accepted: false, mergedLines: baselineEs, corroboratedCount: 0);
++    }
++
++    final matchedCandIdx = List<int?>.filled(n, null);
++    final radius = math.max(6, (n * 0.22).round());
++    var cursor = 0;
++    var corroborated = 0;
++
++    for (var i = 0; i < n; i++) {
++      final base = baselineEs[i];
++      if (base.isEmpty) continue;
++
++      final expected = n <= 1 ? 0 : ((i * (m - 1)) / (n - 1)).round();
++      final low = math.max(cursor, expected - radius);
++      final high = math.min(m - 1, expected + radius);
++
++      var bestJ = -1;
++      var bestScore = 0.0;
++
++      for (var j = low; j <= high; j++) {
++        final sim = _lineSimilarity(base, candidateEs[j]);
++        final distPenalty = ((j - expected).abs() / (radius + 1)) * 0.04;
++        final adjusted = sim - distPenalty;
++        if (sim >= 0.22 && adjusted > bestScore) {
++          bestScore = adjusted;
++          bestJ = j;
++        }
++      }
++
++      if (bestJ >= 0) {
++        matchedCandIdx[i] = bestJ;
++        cursor = bestJ + 1;
++        corroborated++;
++      }
++    }
++
++    final ratio = corroborated / n;
++    final accepted =
++        corroborated >= 3 &&
++        (ratio >= 0.28 || ((m - n).abs() <= 2 && ratio >= 0.18));
++
++    if (!accepted) {
++      return (accepted: false, mergedLines: baselineEs, corroboratedCount: 0);
++    }
++
++    // Exact 1:1 line count match verified across the song: adopt full human
++    // phrasing cleanly on every line.
++    if (m == n && ratio >= 0.25) {
++      return (
++        accepted: true,
++        mergedLines: [
++          for (var i = 0; i < n; i++)
++            candidateEs[i].trim().isNotEmpty
++                ? candidateEs[i].trim()
++                : baselineEs[i],
++        ],
++        corroboratedCount: corroborated,
++      );
++    }
++
++    // Fill exact-length gaps between consecutive corroborated anchors so
++    // poetic/idiomatic lines keep the human translation too.
++    var prevAnchorI = -1;
++    for (var i = 0; i < n; i++) {
++      final curJ = matchedCandIdx[i];
++      if (curJ == null) continue;
++      if (prevAnchorI >= 0) {
++        final prevJ = matchedCandIdx[prevAnchorI]!;
++        final gapI = i - prevAnchorI;
++        final gapJ = curJ - prevJ;
++        if (gapI > 1 && gapI == gapJ) {
++          for (var offset = 1; offset < gapI; offset++) {
++            matchedCandIdx[prevAnchorI + offset] = prevJ + offset;
++          }
++        }
++      }
++      prevAnchorI = i;
++    }
++
++    final merged = <String>[
++      for (var i = 0; i < n; i++)
++        if (matchedCandIdx[i] case final j?)
++          candidateEs[j].trim()
++        else
++          baselineEs[i],
++    ];
++
++    return (
++      accepted: true,
++      mergedLines: merged,
++      corroboratedCount: corroborated,
++    );
++  }
++
++  double _lineSimilarity(String a, String b) {
++    final normA = _normalizeAscii(a);
++    final normB = _normalizeAscii(b);
++    if (normA.isEmpty || normB.isEmpty) return 0;
++    if (normA == normB) return 1.0;
++
++    final rawTokA = _tokens(normA);
++    final rawTokB = _tokens(normB);
++    final contentA = rawTokA
++        .where((t) => t.length >= 2 && !_spanishStopWords.contains(t))
++        .toSet();
++    final contentB = rawTokB
++        .where((t) => t.length >= 2 && !_spanishStopWords.contains(t))
++        .toSet();
++    final setA = contentA.isNotEmpty ? contentA : rawTokA;
++    final setB = contentB.isNotEmpty ? contentB : rawTokB;
++
++    final tokenDice = (setA.isEmpty || setB.isEmpty)
++        ? 0.0
++        : (2.0 * setA.intersection(setB).length) / (setA.length + setB.length);
++
++    final triA = _trigrams(normA);
++    final triB = _trigrams(normB);
++    final trigramDice = (triA.isEmpty || triB.isEmpty)
++        ? 0.0
++        : (2.0 * triA.intersection(triB).length) / (triA.length + triB.length);
++
++    return (0.65 * tokenDice) + (0.35 * trigramDice);
++  }
++
++  static String _cleanTitle(String raw) {
++    final cleaned = raw
++        .replaceAll(_parenMeta, ' ')
++        .replaceAll(_multiSpace, ' ')
++        .trim();
++    return cleaned.isEmpty ? raw.trim() : cleaned;
++  }
++
++  static String _primaryArtist(String raw) {
++    final trimmed = raw.trim();
++    if (trimmed.isEmpty) return '';
++    for (final part in trimmed.split(_artistSplit)) {
++      final candidate = part.trim();
++      if (candidate.isNotEmpty) return candidate;
++    }
++    return trimmed;
++  }
++
++  static String _normalizeAscii(String input) {
++    final lower = input
++        .toLowerCase()
++        .replaceAll('á', 'a')
++        .replaceAll('é', 'e')
++        .replaceAll('í', 'i')
++        .replaceAll('ó', 'o')
++        .replaceAll('ú', 'u')
++        .replaceAll('ü', 'u')
++        .replaceAll('ñ', 'n');
++    return lower
++        .replaceAll(_nonAlphaNum, ' ')
++        .replaceAll(_multiSpace, ' ')
++        .trim();
++  }
++
++  static Set<String> _tokens(String normalized) {
++    if (normalized.isEmpty) return const {};
++    return normalized.split(' ').where((t) => t.isNotEmpty).toSet();
++  }
++
++  static Set<String> _trigrams(String normalized) {
++    final compact = normalized.replaceAll(' ', '');
++    if (compact.length < 3) return compact.isEmpty ? const {} : {compact};
++    final out = <String>{};
++    for (var i = 0; i <= compact.length - 3; i++) {
++      out.add(compact.substring(i, i + 3));
++    }
++    return out;
 +  }
 +}
