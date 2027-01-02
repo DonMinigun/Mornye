@@ -1,0 +1,517 @@
+diff --git a/lib/widgets/library_track_selection_bar.dart b/lib/widgets/library_track_selection_bar.dart
+--- a/lib/widgets/library_track_selection_bar.dart
++++ b/lib/widgets/library_track_selection_bar.dart
+@@ -17,6 +17,7 @@
+     show reEnrichTaskTitle;
+ import 'package:mornye/widgets/selection_action_button.dart';
+ import 'package:mornye/widgets/selection_bottom_bar.dart';
++import 'package:mornye/controllers/batch_japanese_translation_actions.dart';
+ import 'package:mornye/widgets/settings_group.dart'
+     show materialRefreshedLayout;
+ 
+@@ -333,6 +334,22 @@
+         colorScheme: colorScheme,
+         group: SelectionActionGroup.file,
+       ),
++      if (playbackActions case LibrarySelectionPlaybackActions(:final items))
++        SelectionActionButton(
++          icon: Icons.translate_rounded,
++          label: phone
++              ? 'Traducciones (japonés)'
++              : 'Traducciones JP ($selectedCount)',
++          onPressed: hasSelection
++              ? () => runBatchJapaneseTranslations(
++                  context,
++                  items,
++                  onExitSelectionMode: onClose,
++                )
++              : null,
++          colorScheme: colorScheme,
++          group: SelectionActionGroup.file,
++        ),
+       replayGain(remove: false),
+       // Keep the two removals together on desktop so neither wraps alone.
+       if (inlineDelete && !phone)
+diff --git a/rust_backend/crates/core/src/lyrics/payloads.rs b/rust_backend/crates/core/src/lyrics/payloads.rs
+--- a/rust_backend/crates/core/src/lyrics/payloads.rs
++++ b/rust_backend/crates/core/src/lyrics/payloads.rs
+@@ -383,10 +383,10 @@
+             lang.split('-')
+                 .any(|part| part.eq_ignore_ascii_case("Latn"))
+         });
+-    let translation = apple_supplement_lines(&metadata["translations"], &starts, "en", |lang| {
+-        lang.split('-')
+-            .next()
+-            .is_some_and(|part| part.eq_ignore_ascii_case("en"))
++    let translation = apple_supplement_lines(&metadata["translations"], &starts, "es", |lang| {
++        lang.split('-').next().is_some_and(|part| {
++            part.eq_ignore_ascii_case("es") || part.eq_ignore_ascii_case("en")
++        })
+     });
+     for line in lyrics.lines.iter_mut().flatten() {
+         if let Some(supplement) = romanization.get(&line.start_time_ms) {
+diff --git a/rust_backend/crates/core/src/lyrics/payloads/ttml.rs b/rust_backend/crates/core/src/lyrics/payloads/ttml.rs
+--- a/rust_backend/crates/core/src/lyrics/payloads/ttml.rs
++++ b/rust_backend/crates/core/src/lyrics/payloads/ttml.rs
+@@ -31,11 +31,20 @@
+             lang.split('-')
+                 .any(|part| part.eq_ignore_ascii_case("Latn"))
+         });
+-        let translation = supplement(root, &keys, "translation", |lang| {
++        let spanish_translation = supplement(root, &keys, "translation", |lang| {
+             lang.split('-')
+                 .next()
+-                .is_some_and(|part| part.eq_ignore_ascii_case("en"))
++                .is_some_and(|part| part.eq_ignore_ascii_case("es"))
+         });
++        let translation = if spanish_translation.is_empty() {
++            supplement(root, &keys, "translation", |lang| {
++                lang.split('-')
++                    .next()
++                    .is_some_and(|part| part.eq_ignore_ascii_case("en"))
++            })
++        } else {
++            spanish_translation
++        };
+         for line in lyrics.lines.iter_mut().flatten() {
+             if let Some(text) = romanization.get(&line.start_time_ms) {
+                 line.romanization = Some(text.clone());
+diff --git a/lib/controllers/batch_japanese_translation_actions.dart b/lib/controllers/batch_japanese_translation_actions.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/controllers/batch_japanese_translation_actions.dart
+@@ -0,0 +1,434 @@
++import 'dart:async';
++
++import 'package:material_ui/material_ui.dart';
++import 'package:mornye/models/unified_library_item.dart';
++import 'package:mornye/services/lyrics_language_guess.dart';
++import 'package:mornye/services/lyrics_sidecar.dart';
++import 'package:mornye/services/lyrics_translation.dart';
++import 'package:mornye/services/platform_bridge.dart';
++import 'package:mornye/services/player_lyrics_persistence.dart';
++import 'package:mornye/services/source_metadata_events.dart';
++import 'package:mornye/utils/logger.dart';
++import 'package:mornye/utils/lyrics_metadata_helper.dart';
++import 'package:mornye/utils/lyrics_parser.dart';
++import 'package:mornye/widgets/app_snack_bar.dart';
++import 'package:mornye/widgets/batch_progress_dialog.dart';
++import 'package:mornye/widgets/sheet_pages.dart' show SheetFlow;
++
++final _log = AppLogger('BatchJapaneseTranslations');
++
++/// Built-in providers that can include official translations (TTML / Apple
++/// payloads), checked first when enabled.
++const _translationCapableProviders = <String>[
++  'apple_music',
++  'mornye_lyrics',
++  'lrcred',
++  'betterlyrics',
++];
++
++const _providerTimeout = Duration(seconds: 35);
++
++final _kanaPattern = RegExp(r'[\u3040-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]');
++final _spanishCharPattern = RegExp(r'[áéíóúüñ¡¿]', caseSensitive: false);
++
++int _kanaCount(String text) => _kanaPattern.allMatches(text).length;
++
++bool _isJapaneseLyrics(ParsedLyrics lyrics) {
++  final texts = [
++    for (final line in lyrics.lines)
++      if (line.text.trim().isNotEmpty) line.text,
++  ];
++  if (texts.isEmpty) return false;
++  if (guessLyricsLanguage(texts) == 'ja') return true;
++  // Mixed Japanese/English songs often contain fewer than 85% kana+kanji,
++  // so 3 or more Hiragana/Katakana characters still reliably mark Japanese.
++  return _kanaCount(texts.join('\n')) >= 3;
++}
++
++bool _metadataLooksJapanese(UnifiedLibraryItem item) =>
++    _kanaCount('${item.trackName} ${item.artistName} ${item.albumName}') >= 1;
++
++bool _looksSpanish(ParsedLyrics lyrics) {
++  final translations = [
++    for (final line in lyrics.lines)
++      if (line.translation != null && line.translation!.trim().isNotEmpty)
++        line.translation!.trim(),
++  ];
++  if (translations.isEmpty) return false;
++  if (guessLyricsLanguage(translations) == 'es') return true;
++  final joined = translations.join('\n');
++  final (_, counts) = lyricsCommonWords(joined);
++  final esHits = counts['es'] ?? 0;
++  final enHits = counts['en'] ?? 0;
++  if (esHits >= 3 && esHits > enHits) return true;
++  if (_spanishCharPattern.allMatches(joined).length >= 2 && esHits >= enHits) {
++    return true;
++  }
++  return false;
++}
++
++/// Merges [fetched] translations (and romanization when missing) onto [existing]
++/// without altering [existing]'s line or word-by-word timestamps.
++ParsedLyrics _mergeProviderTranslations(
++  ParsedLyrics existing,
++  ParsedLyrics fetched,
++) {
++  var merged = mergeSavedLyrics(existing, fetched);
++  if (!existing.synced || !fetched.synced) return merged;
++
++  final translatedFetched = [
++    for (final line in fetched.lines)
++      if (!line.isBackground &&
++          ((line.translation?.trim().isNotEmpty ?? false) ||
++              (line.romanization?.trim().isNotEmpty ?? false)))
++        line,
++  ];
++  if (translatedFetched.isEmpty) return merged;
++
++  var changed = false;
++  final lines = <LyricLine>[];
++  for (final line in merged.lines) {
++    if (line.isBackground ||
++        line.text.trim().isEmpty ||
++        (line.translation?.trim().isNotEmpty ?? false)) {
++      lines.add(line);
++      continue;
++    }
++    LyricLine? nearest;
++    var bestDiff = 751;
++    for (final candidate in translatedFetched) {
++      if (candidate.translation?.trim().isEmpty ?? true) continue;
++      final diff = (candidate.time - line.time).inMilliseconds.abs();
++      if (diff < bestDiff) {
++        bestDiff = diff;
++        nearest = candidate;
++      }
++    }
++    if (nearest != null) {
++      changed = true;
++      lines.add(
++        line.withTranslation(
++          nearest.translation!.trim(),
++          romanization:
++              (line.romanization?.trim().isNotEmpty ?? false)
++                  ? line.romanization
++                  : nearest.romanization?.trim(),
++        ),
++      );
++    } else {
++      lines.add(line);
++    }
++  }
++  if (!changed) return merged;
++  return ParsedLyrics(
++    synced: merged.synced,
++    wordSynced: merged.wordSynced,
++    lines: List.unmodifiable(lines),
++    plainText: merged.plainText,
++    writers: merged.writers,
++    provider: merged.provider,
++  );
++}
++
++Future<({String raw, ParsedLyrics parsed})?> _readExistingLyrics(
++  String source,
++) async {
++  const mlrcStore = LyricsSidecarStore(extension: mlrcExtension);
++  const lrcStore = LyricsSidecarStore(extension: lrcExtension);
++
++  ParsedLyrics? mlrcParsed;
++  try {
++    final mlrc = await mlrcStore.read(source);
++    if (mlrc != null && hasUsableLyricsContent(mlrc)) {
++      mlrcParsed = await readMlrc(mlrc, LyricsParser.parseAsyncNative);
++    }
++  } catch (e) {
++    _log.d('Could not read .mlrc for $source: $e');
++  }
++
++  String? baseRaw;
++  ParsedLyrics? baseParsed;
++  try {
++    final lrc = await lrcStore.read(source);
++    if (lrc != null && hasUsableLyricsContent(lrc)) {
++      baseRaw = lrc;
++      baseParsed = await LyricsParser.parseAsyncNative(lrc);
++    }
++  } catch (e) {
++    _log.d('Could not read .lrc for $source: $e');
++  }
++
++  if (baseParsed == null) {
++    if (safPlayerLyrics.pendingLyrics(source) case final pending?
++        when hasUsableLyricsContent(pending)) {
++      baseRaw = pending;
++      baseParsed = await LyricsParser.parseAsyncNative(pending);
++    }
++  }
++
++  if (baseParsed == null) {
++    try {
++      final metadata = await PlatformBridge.readDisplayAudioMetadata(source);
++      final embedded = metadata['lyrics']?.toString() ?? '';
++      if (hasUsableLyricsContent(embedded)) {
++        baseRaw = embedded;
++        baseParsed = await LyricsParser.parseAsyncNative(embedded);
++      }
++    } catch (e) {
++      _log.d('Could not read embedded lyrics for $source: $e');
++    }
++  }
++
++  if (baseParsed != null) {
++    final combined = mlrcParsed == null
++        ? baseParsed
++        : mergeSavedLyrics(baseParsed, mlrcParsed);
++    return (raw: baseRaw ?? '', parsed: combined);
++  }
++  if (mlrcParsed != null) {
++    return (raw: '', parsed: mlrcParsed);
++  }
++  return null;
++}
++
++Future<List<String>> _resolveTranslationProviders() async {
++  try {
++    final enabled = await PlatformBridge.getEnabledLyricsProviders();
++    if (enabled.isEmpty) return const [];
++    final preferred = <String>[];
++    for (final provider in enabled) {
++      if (_translationCapableProviders.contains(provider) ||
++          provider.startsWith('extension:')) {
++        preferred.add(provider);
++      }
++    }
++    return preferred.isNotEmpty ? preferred : enabled;
++  } catch (e) {
++    _log.w('Could not read enabled lyrics providers: $e');
++    return const [];
++  }
++}
++
++/// Requests translations for Japanese songs from the built-in enabled lyrics
++/// providers (preferring Spanish with English fallback) and saves them in each
++/// song's `.mlrc` sidecar without overwriting `.lrc` word-by-word files.
++Future<void> runBatchJapaneseTranslations(
++  BuildContext sourceContext,
++  List<UnifiedLibraryItem> selectedItems, {
++  required VoidCallback onExitSelectionMode,
++}) async {
++  if (selectedItems.isEmpty) return;
++
++  final context = Navigator.of(sourceContext, rootNavigator: true).context;
++  final count = selectedItems.length;
++
++  await SheetFlow.run(context, (flow) async {
++    final question = flow.question(
++      title: 'Traducciones (japonés)',
++      message: count == 1
++          ? 'Se consultarán los servicios de letras integrados para buscar traducción al español (con respaldo en inglés) y guardarla en el archivo .mlrc sin modificar tu .lrc.'
++          : 'Se revisarán $count canciones para solicitar traducciones de las canciones japonesas a los servicios de letras integrados (español con respaldo en inglés). Las canciones no japonesas o que ya tengan traducción se omitirán automáticamente.',
++      confirmLabel: 'Solicitar traducciones',
++      confirmIsDefault: true,
++    );
++    if (!(await question.ask() ?? false)) return;
++    if (sourceContext.mounted) onExitSelectionMode();
++    if (!context.mounted) return;
++    await _runBatch(context, flow, selectedItems);
++  });
++}
++
++Future<void> _runBatch(
++  BuildContext context,
++  SheetFlow flow,
++  List<UnifiedLibraryItem> selectedItems,
++) async {
++  final total = selectedItems.length;
++  const mlrcStore = LyricsSidecarStore(extension: mlrcExtension);
++
++  var savedSpanish = 0;
++  var savedEnglish = 0;
++  var alreadyTranslated = 0;
++  var skippedNotJapanese = 0;
++  var notFound = 0;
++  var failed = 0;
++  var told = false;
++
++  final message = await BatchProgressDialog.run(
++    context: context,
++    flow: flow,
++    title: 'Buscando traducciones (japonés)',
++    total: total,
++    icon: Icons.translate_rounded,
++    canMinimize: true,
++    single: true,
++    onTold: () => told = true,
++    action: (work) async {
++      final providers = await _resolveTranslationProviders();
++      if (providers.isEmpty) {
++        work.failed = true;
++        return work.summary = 'No hay servicios de letras integrados activos';
++      }
++
++      for (final (index, item) in selectedItems.indexed) {
++        if (work.cancelled) break;
++        final source = item.filePath;
++        final cover = item.localCoverPath ?? item.coverUrl;
++        work.update(
++          current: index + 1,
++          detail: item.trackName,
++          cover: cover,
++        );
++
++        if (source.isEmpty ||
++            source.startsWith('http') ||
++            !mlrcStore.canWrite(source)) {
++          failed++;
++          continue;
++        }
++
++        final existing = await _readExistingLyrics(source);
++        if (work.cancelled) break;
++
++        if (existing != null && lyricsHaveTranslation(existing.parsed)) {
++          alreadyTranslated++;
++          continue;
++        }
++
++        final knownJapanese = existing != null
++            ? _isJapaneseLyrics(existing.parsed)
++            : _metadataLooksJapanese(item);
++
++        // When processing multiple tracks, skip songs confirmed not to be Japanese.
++        // For a single selected song without local lyrics, check the fetched lyrics.
++        if (existing != null && !knownJapanese) {
++          skippedNotJapanese++;
++          continue;
++        }
++        if (existing == null && !knownJapanese && total > 1) {
++          skippedNotJapanese++;
++          continue;
++        }
++
++        final seconds =
++            (item.historyItem?.duration ?? item.localItem?.duration) ??
++            item.toTrack().duration;
++        final durationMs = seconds > 0 ? seconds * 1000 : 0;
++
++        ({String raw, ParsedLyrics parsed, bool isSpanish})? best;
++        var sawJapaneseOnline = knownJapanese;
++
++        for (final provider in providers) {
++          if (work.cancelled) break;
++          try {
++            final response = await PlatformBridge.getLyricsFromProvider(
++              provider,
++              trackName: item.trackName,
++              artistName: item.artistName,
++              durationMs: durationMs,
++            ).timeout(_providerTimeout);
++            if (work.cancelled) break;
++            if (response['unavailable'] == true) continue;
++            final raw = response['lyrics']?.toString() ?? '';
++            if (!hasUsableLyricsContent(raw)) continue;
++            final parsed = await LyricsParser.parseAsyncNative(raw);
++            if (work.cancelled) break;
++            if (_isJapaneseLyrics(parsed)) {
++              sawJapaneseOnline = true;
++            } else if (!knownJapanese) {
++              continue;
++            }
++            if (!lyricsHaveTranslation(parsed)) continue;
++            final spanish = _looksSpanish(parsed);
++            if (spanish) {
++              best = (raw: raw, parsed: parsed, isSpanish: true);
++              break;
++            }
++            best ??= (raw: raw, parsed: parsed, isSpanish: false);
++          } catch (e) {
++            _log.d(
++              'Provider $provider returned no translation for ${item.trackName}: $e',
++            );
++          }
++        }
++
++        if (work.cancelled) break;
++        if (!sawJapaneseOnline) {
++          skippedNotJapanese++;
++          continue;
++        }
++        if (best == null) {
++          notFound++;
++          continue;
++        }
++
++        try {
++          final merged = existing != null
++              ? _mergeProviderTranslations(existing.parsed, best.parsed)
++              : best.parsed;
++          if (!lyricsHaveTranslation(merged)) {
++            notFound++;
++            continue;
++          }
++          final rawBase = existing != null && existing.raw.trim().isNotEmpty
++              ? existing.raw
++              : best.raw;
++          final mlrcContent = buildMlrc(raw: rawBase, shown: merged);
++          await mlrcStore.write(source, mlrcContent);
++          unawaited(SourceMetadataEvents.instance.publish(source));
++          if (best.isSpanish) {
++            savedSpanish++;
++          } else {
++            savedEnglish++;
++          }
++        } catch (e) {
++          _log.w('Could not save translation .mlrc for ${item.trackName}: $e');
++          failed++;
++        }
++      }
++
++      final savedTotal = savedSpanish + savedEnglish;
++      final parts = <String>[
++        if (savedSpanish > 0)
++          savedSpanish == 1
++              ? '1 en español'
++              : '$savedSpanish en español',
++        if (savedEnglish > 0)
++          savedEnglish == 1
++              ? '1 en inglés (respaldo)'
++              : '$savedEnglish en inglés (respaldo)',
++        if (alreadyTranslated > 0)
++          alreadyTranslated == 1
++              ? '1 ya tenía traducción'
++              : '$alreadyTranslated ya tenían traducción',
++        if (skippedNotJapanese > 0)
++          skippedNotJapanese == 1
++              ? '1 no japonesa omitida'
++              : '$skippedNotJapanese no japonesas omitidas',
++        if (notFound > 0)
++          notFound == 1
++              ? '1 sin traducción disponible'
++              : '$notFound sin traducción disponible',
++        if (failed > 0) failed == 1 ? '1 error' : '$failed errores',
++      ];
++      final summary = work.cancelled
++          ? (parts.isEmpty
++                ? 'Proceso detenido'
++                : 'Detenido · ${parts.join(' · ')}')
++          : (parts.isEmpty
++                ? 'No se encontraron traducciones'
++                : parts.join(' · '));
++      work.failed =
++          savedTotal == 0 &&
++          alreadyTranslated == 0 &&
++          skippedNotJapanese == 0 &&
++          !work.cancelled;
++      work.incomplete = work.cancelled || notFound > 0 || failed > 0;
++      return work.summary = summary;
++    },
++  );
++  flow.close();
++  if (!told && context.mounted) {
++    showAppSnackBar(context, content: Text(message));
++  }
++}
